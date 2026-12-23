@@ -86,7 +86,8 @@ class Track:
 
     def add_section_reading(self, k, p, cov):
         old = self.sec.get(k, ((), 0.0))[0]
-        self.sec[k] = ((old + (p,))[-cfg.WINDOW:], cov)
+        # a new dict, not an in-place insert: other threads may be looping over the old one
+        self.sec = {**self.sec, k: ((old + (p,))[-cfg.WINDOW:], cov)}
 
     def add_pres_reading(self, p):
         self.pres_readings = (self.pres_readings + (p,))[-cfg.WINDOW:]
