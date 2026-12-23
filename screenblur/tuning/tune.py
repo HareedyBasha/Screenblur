@@ -51,6 +51,8 @@ import numpy as np
 
 
 from screenblur import paths
+from screenblur.core import combine
+from screenblur.core.combine import logit, sig
 from screenblur import settings as cfg
 from screenblur.core import fusion as fusion_mod
 from screenblur.core import sections as sections_mod
@@ -98,15 +100,6 @@ BUDGETS = {   # lhs samples, cma runs, evals per run, cv: lhs, runs, evals
     "normal": (6000, 6, 8000, 1500, 2, 4000),
     "thorough": (15000, 10, 16000, 3000, 3, 8000),
 }
-
-
-def sig(x):
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -50.0, 50.0)))
-
-
-def logit_c(p):
-    p = np.clip(p, 1e-3, 1.0 - 1e-3)
-    return np.log(p / (1.0 - p))
 
 
 # ============================================================== the data
@@ -396,55 +389,49 @@ class Evaluator:
         j = area.argmax(1)
         has_face = area[r, j] > 0
         pf, fhh = d.fp[r, j], d.fh[r, j]
-        bust, full = P["BODY_VIS_BUST"], P["BODY_VIS_FULL"]
-        vis = np.clip((np.maximum(d.wb, d.hb) / np.maximum(1.0, fhh) - bust) / max(0.1, full - bust), 0.0, 1.0)
+        vis = combine.visibility(np.maximum(d.wb, d.hb), fhh, P["BODY_VIS_BUST"], P["BODY_VIS_FULL"])
         # body
         crop_ok = (d.ch >= P["BODY_MIN_PX"]) & (d.cw >= P["BODY_MIN_PX"] // 2)     # the CLIP pass happens
         body_ok = crop_ok & (fx["BODY_WEIGHT_ON"])                                  # ... and the whole-body reading counts
         p2 = sig(S * (d.f0 - d.f1))
         if d.has_gear and cfg.GEAR_CLASS:
-            pg = sig(S * d.g - np.logaddexp(S * d.f0, S * d.f1) + P["GEAR_BIAS"])
+            pg = combine.gear_probability(S * d.f0, S * d.f1, S * d.g, P["GEAR_BIAS"])
         else:
             pg = 0.0
         pb = p2 * (1.0 - pg)
         if d.has_style and cfg.STYLE_ROUTER:
-            amt = np.clip((sig(S * d.ds) - P["STYLE_MIN_P"]) / max(1e-6, P["STYLE_FULL_P"] - P["STYLE_MIN_P"]), 0.0, 1.0)
+            amt = combine.ramp(sig(S * d.ds), P["STYLE_MIN_P"], P["STYLE_FULL_P"])
         else:
             amt = 0.0
         amt = np.where(crop_ok, amt, 0.0)                      # style and presence come from the body crop's CLIP pass:
-        fw_ = fx["FACE_WEIGHT"] * (1.0 - min(P["STYLE_FACE_CUT"], 0.99) * amt)   # no body crop, no style reading
+        fw_ = combine.face_weight(fx["FACE_WEIGHT"], P["STYLE_FACE_CUT"], amt)        # no body crop, no style reading
         fw_ = fw_ * np.ones(d.n)
         face_valid = has_face & (fw_ > 0)
-        bw = P["BODY_WEIGHT"] * np.where(has_face, P["BODY_MIN_W"] + (1.0 - P["BODY_MIN_W"]) * vis, 1.0)
-        num = np.where(face_valid, fw_ * logit_c(pf), 0.0) + np.where(body_ok, bw * logit_c(pb), 0.0)
-        den = np.where(face_valid, fw_, 0.0) + np.where(body_ok, bw, 0.0)
+        bw = P["BODY_WEIGHT"] * np.where(has_face, combine.body_factor(vis, P["BODY_MIN_W"]), 1.0)
+        evidence = [(fw_, pf, face_valid), (bw, pb, body_ok)]
         sec_on = crop_ok & head_ok                                  # sections need the body pass and a placed face
         for k, key in enumerate(sections_mod.SECTION_KEYS):
             wk = P["BODY_W_" + key]
             if wk <= 0:
                 continue
             cov = d.sec_cov[:, k]
-            use = sec_on & (cov > 0)
             pk = sig(S * (d.sec_f0[:, k] - d.sec_f1[:, k]))
             if d.has_gear and cfg.GEAR_CLASS:
-                pk = pk * (1.0 - sig(S * d.sec_g[:, k] - np.logaddexp(S * d.sec_f0[:, k], S * d.sec_f1[:, k]) + P["GEAR_BIAS"]))
-            w = wk * cov
-            num = num + np.where(use, w * logit_c(pk), 0.0)
-            den = den + np.where(use, w, 0.0)
-        has_parts = den > 0
-        z = np.where(has_parts, num / np.where(has_parts, den, 1.0), 0.0)
+                pk = pk * (1.0 - combine.gear_probability(S * d.sec_f0[:, k], S * d.sec_f1[:, k], S * d.sec_g[:, k],
+                                                          P["GEAR_BIAS"]))
+            evidence.append((wk * cov, pk, sec_on & (cov > 0)))
+        z, has_parts = combine.weighted_log_odds(evidence)
         if d.has_pres and P["PERSON_GATE_MIN"] < 1.0:
-            g = np.clip((sig(S * d.dp) - P["PERSON_GATE_LO"]) / max(1e-6, P["PERSON_GATE_HI"] - P["PERSON_GATE_LO"]), 0.0, 1.0)
-            z = z * np.where(crop_ok, P["PERSON_GATE_MIN"] + (1.0 - P["PERSON_GATE_MIN"]) * g, 1.0)
+            g = combine.gate_factor(sig(S * d.dp), P["PERSON_GATE_MIN"], P["PERSON_GATE_LO"], P["PERSON_GATE_HI"])
+            z = z * np.where(crop_ok, g, 1.0)
         if learned is not None:                                # the flag memory's push, added after the gate as in fused_p
             z = z + learned
             has_parts = has_parts | (learned != 0)
-        zz = logit_c(sig(np.clip(z, -50, 50))) - float(logit_c(np.array(P["BLUR_THRESHOLD"])))
+        zz = combine.margin(sig(z), P["BLUR_THRESHOLD"])
         band = np.where(has_face, P["UNCERTAIN_Z_FACE"], P["UNCERTAIN_Z"])
-        out = np.where(has_parts, np.where(zz >= band, True, np.where(zz <= -band, False, P["BLUR_UNKNOWN"])),
-                       P["BLUR_UNKNOWN"])
+        out = np.where(has_parts, combine.decide(zz, band, P["BLUR_UNKNOWN"]), P["BLUR_UNKNOWN"])
         R.blur, R.detected, R.out, R.zz, R.band, R.has_parts = det & out, det, out, zz, band, has_parts
-        R.p = sig(zz + float(logit_c(np.array(P["BLUR_THRESHOLD"]))))
+        R.p = sig(zz + float(logit(np.array(P["BLUR_THRESHOLD"]))))
         return R
 
     def readings(self, P):
@@ -461,7 +448,7 @@ class Evaluator:
         def body_p(f0, f1, g):
             p = sig(S * (f0 - f1))
             if d.has_gear and cfg.GEAR_CLASS:
-                p = p * (1.0 - sig(S * g - np.logaddexp(S * f0, S * f1) + P["GEAR_BIAS"]))
+                p = p * (1.0 - combine.gear_probability(S * f0, S * f1, S * g, P["GEAR_BIAS"]))
             return p
         pb = np.where(crop_ok, body_p(d.f0, d.f1, d.g), np.nan)
         sec = np.full((d.n, len(sections_mod.SECTION_KEYS)), np.nan)

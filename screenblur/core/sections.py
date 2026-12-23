@@ -1,5 +1,6 @@
 """Faces within a person box, and the body sections placed from them."""
 from screenblur import settings as cfg
+from screenblur.core import combine
 
 
 SECTION_KEYS = ("CHEST", "STOMACH", "WAIST", "THIGH", "KNEE")
@@ -56,4 +57,4 @@ def pick_face(faces, w, h):
         return None
     f = max(ok, key=lambda f: f[2] * f[3])
     ratio = max(w, h) / max(1.0, f[3])
-    return f[4], min(1.0, max(0.0, (ratio - cfg.BODY_VIS_BUST) / max(0.1, cfg.BODY_VIS_FULL - cfg.BODY_VIS_BUST)))
+    return f[4], float(combine.ramp(ratio, cfg.BODY_VIS_BUST, cfg.BODY_VIS_FULL, 0.1))

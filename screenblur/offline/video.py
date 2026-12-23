@@ -66,6 +66,7 @@ import cv2
 import numpy as np
 
 from screenblur import paths
+from screenblur.core import combine
 from screenblur.clock import VirtualClock
 from screenblur.clock import use as use_clock
 from screenblur.install import wizard, yolo
@@ -246,7 +247,6 @@ def analysis_plan(mode, args, info):
 
 def analyse(src, info, args, work, mode, plan):
     from screenblur import settings as cfg
-    from screenblur.core import fusion as fusion_mod
     from screenblur.live import pipeline as pipeline_mod
     from screenblur.models import loader as loader_mod
     for k, v in plan["settings"].items():
@@ -315,7 +315,7 @@ def analyse(src, info, args, work, mode, plan):
     for name, sec in sorted(spent_in.items(), key=lambda kv: -kv[1]):
         print(f"  {name:<22}{sec / max(1, n_done) * 1000:7.1f} ms  ({sec / max(1e-6, sum(spent_in.values())):.0%})")
     params = {k: getattr(cfg, k) for k in PARAM_NAMES if hasattr(cfg, k)}
-    params["threshold_z"] = fusion_mod.logit(cfg.BLUR_THRESHOLD)
+    params["threshold_z"] = float(combine.logit(cfg.BLUR_THRESHOLD))
     params["lag_s"] = 0.5 * params.get("WINDOW", 8) * plan["lag_gap"]     # readings average the last WINDOW checks
     an = {"version": ANALYSIS_VERSION, "sig": plan["sig"], "mode": mode, "speed_fps": speed,
           "video": {"fps": fps, "w": info["w"], "h": info["h"], "frames": n_done,
@@ -364,7 +364,7 @@ def record(pl, i, clock, fps, frame, data, ids, refs, thumbs):
             d["box"].append(box)
             d["fbox"].append(fbox)
             d["obs"].append(1 if obs else 0)
-            d["z"].append(None if p is None else round(float(fusion_mod.logit(p)), 3))
+            d["z"].append(None if p is None else round(float(combine.logit(p)), 3))
             d["face"].append(1 if t.readings else 0)
             d["ext"].append(1 if ext else 0)
             # keep a picture of the person for review.html: the biggest, clearest one seen so far
