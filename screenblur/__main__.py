@@ -11,6 +11,7 @@ COMMANDS = {
     "collect": ("tuning.collect", "tuning step 1: collect crops"),
     "label": ("tuning.label", "tuning step 2: label them"),
     "tune": ("tuning.tune", "tuning step 3: find better settings"),
+    "train": ("tuning.train", "train the classifier on your labels"),
     "eval-style": ("tuning.eval_style", "measure the drawn / real router"),
     "bench-detector": ("bench.detector", "time the person detector"),
     "bench-clip": ("bench.clip", "time the CLIP model"),

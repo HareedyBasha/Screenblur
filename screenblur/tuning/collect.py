@@ -11,25 +11,26 @@ Inputs can be any mix of:
   - a folder of screenshots (.png .jpg .jpeg .webp); one folder counts as one source
   - a single picture
 
-It runs the person detector (YOLO) and the anime detector at a very low confidence, so that it finds many
+It runs the person detector (YOLO) and the anime detector at a low confidence, so that it finds
 more boxes than blur.py would act on: real people AND the detector's mistakes (text, cars, UI squares, parts of
 characters). Each kept box becomes a crop. You label the crops with label.py (W / M / N), and tune then also
 chooses CONF and ANIME_CONF from how many of the boxes you called "not a person".
 
 WHAT IT KEEPS (labeling time is the scarce thing, so most of the boxes are thrown away on purpose):
   - boxes too small to matter: blur.py only reads a body when the box is about 64 px tall, so a box under
-    --min-height px (default 48) or under --min-height-frac (default 4.5 %) of the frame height is ignored
+    --min-height px (default 96) or under --min-height-frac (default 4.5 %) of the frame height is ignored
   - the same person in neighbouring frames is one track; at most --max-per-track crops are kept per track
   - near-identical crops (a person standing still, a menu held for seconds) are kept once
+  - crops that look alike to CLIP (the same background character after the camera moved) are kept once per source:
+    see --same-look, and check what it drops with --show-dropped
   - each source keeps at most --per-source crops. They are spread over four ranges of detector confidence, weighted
-    toward the confident ones (--bin-weights 1,2,3,4: real people and close calls teach the most; a few dozen
-    of the very low-confidence boxes are enough to tune CONF)
+    toward the confident ones (--bin-weights 0,1,3,6: real people and close calls teach the most)
   - everything goes into dataset\\ (change with --dir): crops\\, context\\ (the whole frame with the box drawn,
     to judge hard ones), meta.json. Running it again adds to the dataset; the same box is never added twice.
 
-LONG VIDEOS: only --max-frames frames (default 600 = 5 minutes at 2 frames a second) are looked at per source. A long
-video is better used in pieces: pick the interesting minutes with --start / --end (seconds). Frames are read twice
-(once to detect, once to cut the few that are kept), so memory stays small however long the video is.
+LONG VIDEOS are scanned from start to end, and the crops are picked at random from all of it. Frames are read twice
+(once to detect, once to cut the few that are kept), so memory stays small however long the video is, but the time
+grows with its length. --start / --end (seconds) limit it to a part, and --max-frames stops early.
 
 The source name (the folder or video name) is also what tune.py keeps together when it checks itself on data it has
 not tuned on, so use a variety of sources: several games, store pages, different art styles (see the README's
@@ -49,6 +50,7 @@ import numpy as np
 from screenblur import paths
 from screenblur import settings as cfg
 from screenblur.core import geometry as geometry_mod
+from screenblur.models import clip as clip_mod
 from screenblur.models import anime as anime_mod
 from screenblur.models import person as person_mod
 
@@ -234,6 +236,44 @@ def pick_samples(tracks, max_per_track, n, weights, rng):
     return stratified_take(chosen, n, lambda s_: score_of(s_[1]), weights, rng)
 
 
+LOOK_LEVELS = (0.90, 0.93, 0.95, 0.97)                     # what --preview reports
+
+
+def load_clip():
+    """The CLIP body stage, or None when its files aren't built."""
+    stage = clip_mod.make_body_stage()
+    return stage if isinstance(stage, clip_mod.ClipStage) else None
+
+
+def most_alike(emb, seen):
+    """(index, cosine similarity) of the closest vector in `seen`, or (-1, 0.0) when it is empty."""
+    if not seen:
+        return -1, 0.0
+    sims = np.stack(seen) @ emb
+    i = int(sims.argmax())
+    return i, float(sims[i])
+
+
+def count_repeats(before, embs, level):
+    """How many of `embs` (taken in order) look like an earlier one, or like one already in the dataset."""
+    seen, n = list(before), 0
+    for e in embs:
+        if most_alike(e, seen)[1] >= level:
+            n += 1
+        else:
+            seen.append(e)
+    return n
+
+
+def save_pair(folder, name, sim, kept_crop, dropped_crop):
+    """A picture of the kept crop beside the one dropped for looking like it, to check --same-look by eye."""
+    fit = lambda c: cv2.resize(c, (max(1, int(c.shape[1] * 320 / c.shape[0])), 320))
+    gap = np.zeros((320, 12, 3), np.uint8)
+    pair = np.hstack([fit(kept_crop), gap, fit(dropped_crop)])
+    os.makedirs(folder, exist_ok=True)
+    imwrite_u(os.path.join(folder, f"{sim:.3f}_{name}.jpg"), cv2.cvtColor(pair, cv2.COLOR_RGB2BGR))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Collect candidate crops for labeling.")
     ap.add_argument("inputs", nargs="+", help="recording folders, videos, picture folders or pictures")
@@ -241,24 +281,30 @@ def main():
     ap.add_argument("--fps", type=float, default=2.0, help="frames per second to look at (default 2; 3-4 for fast action)")
     ap.add_argument("--start", type=float, default=0.0, help="videos and recordings: start at this many seconds")
     ap.add_argument("--end", type=float, default=0.0, help="videos and recordings: stop at this many seconds (0 = the end)")
-    ap.add_argument("--low-conf", type=float, default=0.05, help="detector confidence floor (default 0.05)")
+    ap.add_argument("--low-conf", type=float, default=0.15, help="detector confidence floor (default 0.15)")
     ap.add_argument("--per-source", type=int, default=200, help="most crops kept per source (default 200)")
-    ap.add_argument("--bin-weights", default="1,2,3,4",
-                    help="share of a source's crops for detector confidence 0.05-0.15, 0.15-0.30, 0.30-0.50, 0.50+ (default 1,2,3,4)")
+    ap.add_argument("--bin-weights", default="0,1,3,6",
+                    help="share of a source's crops per range: 0.05-0.15, 0.15-0.30, 0.30-0.50, 0.50+ (default 0,1,3,6)")
     ap.add_argument("--max-per-track", type=int, default=2, help="most crops of one person (default 2)")
-    ap.add_argument("--min-height", type=int, default=48, help="ignore boxes shorter than this many px (default 48)")
+    ap.add_argument("--min-height", type=int, default=96, help="ignore boxes shorter than this many px (default 96)")
     ap.add_argument("--min-height-frac", type=float, default=0.045,
                     help="...or shorter than this share of the frame height (default 0.045)")
     ap.add_argument("--dup-diff", type=float, default=4.0,
                     help="a crop that differs from one already kept by less than this (0-255, on a 12x12 thumbnail) and has "
                          "about the same size counts as the same (default 4)")
-    ap.add_argument("--max-frames", type=int, default=600, help="most frames looked at per source (default 600)")
+    ap.add_argument("--same-look", type=float, default=0.95,
+                    help="crops of one source this alike to CLIP (cosine similarity, 1 = identical) are kept once\n"
+                         "(default 0.95; lower drops more; 0 turns it off)")
+    ap.add_argument("--show-dropped", action="store_true",
+                    help="save each dropped look-alike beside the crop it matched, in <dir>\\dropped\\")
+    ap.add_argument("--max-frames", type=int, default=0,
+                    help="stop after this many frames per source (default 0 = the whole video)")
     ap.add_argument("--preview", action="store_true", help="detect and report what would be kept; save nothing")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     weights = [float(v) for v in args.bin_weights.split(",")]
     if len(weights) != len(BINS) or sum(weights) <= 0:
-        sys.exit("--bin-weights needs four numbers, for example 1,2,3,4")
+        sys.exit("--bin-weights needs four numbers, for example 0,1,3,6")
 
     cfg.CONF_LOW = args.low_conf                              # detect() keeps everything above these
     cfg.ANIME_CONF_LOW = args.low_conf
@@ -270,8 +316,13 @@ def main():
     else:
         print("note: no anime detector: only YOLO boxes are collected (tune then won't tune ANIME_CONF)")
 
-    os.makedirs(os.path.join(args.dir, "crops"), exist_ok=True)
-    os.makedirs(os.path.join(args.dir, "context"), exist_ok=True)
+    clip = load_clip() if args.same_look > 0 else None
+    if args.same_look > 0 and clip is None:
+        print("note: CLIP isn't built (python -m screenblur setup): only near-identical pictures are dropped")
+
+    if not args.preview:
+        os.makedirs(os.path.join(args.dir, "crops"), exist_ok=True)
+        os.makedirs(os.path.join(args.dir, "context"), exist_ok=True)
     meta_path = os.path.join(args.dir, "meta.json")
     meta = {"version": 1, "head_fraction": cfg.HEAD_FRACTION, "anime_used": anime is not None, "entries": []}
     if os.path.exists(meta_path):
@@ -289,7 +340,7 @@ def main():
             src = sources.setdefault(name, {"paths": [], "frames": [], "boxes": 0, "small": 0, "capped": False})
             if path not in src["paths"]:
                 src["paths"].append(path)
-            if len(src["frames"]) >= args.max_frames:
+            if args.max_frames and len(src["frames"]) >= args.max_frames:
                 src["capped"] = True
                 break
             h, w = frame.shape[:2]
@@ -312,13 +363,18 @@ def main():
         line = (f"{name}: {len(src['frames'])} frames{' (stopped at --max-frames; use --start/--end for other parts)' if src['capped'] else ''}"
                 f" -> {src['boxes']} raw boxes -> {n_cands} big enough ({src['small']} too small) -> {len(tracks)} tracks"
                 f" -> {len(samples)} chosen")
-        if args.preview:
-            print(line + f" -> about {min(len(samples), args.per_source)} would be kept after removing near-duplicates")
-            continue
         need = {}
         for fid, c in samples:
             need.setdefault(fid, []).append(c)
         kept, sigs, dups = [], [], 0
+        before, embs, looks = [], [], 0           # CLIP vectors: already in the dataset / of this run
+        if clip is not None:
+            for e in meta["entries"]:
+                if e["source"] == name:
+                    old = imread_u(os.path.join(args.dir, "crops", e["name"] + ".jpg"))
+                    if old is not None:
+                        before.append(clip.embed(np.ascontiguousarray(old[:, :, ::-1]), views=1))
+        seen, seen_crops = list(before), [None] * len(before)
         for path in src["paths"]:
             for n2, fid, frame in iter_frames(path, args.fps, args.start, args.end):
                 if n2 != name or fid not in need:
@@ -339,6 +395,18 @@ def main():
                         dups += 1
                         continue
                     sigs.append((sig, cw_, ch_))
+                    if clip is not None:                  # the same person against a moved camera or new background
+                        emb = clip.embed(crop, views=1)
+                        embs.append(emb)
+                        i, sim = most_alike(emb, seen)
+                        if sim >= args.same_look:
+                            looks += 1
+                            if args.show_dropped and not args.preview and seen_crops[i] is not None:
+                                save_pair(os.path.join(args.dir, "dropped"),
+                                          f"{safe_name(name)}_{fid:06d}_{looks}", sim, seen_crops[i], crop)
+                            continue
+                        seen.append(emb)
+                        seen_crops.append(crop)
                     ctx = cv2.cvtColor(thumb, cv2.COLOR_RGB2BGR).copy()
                     x, y, w, h = box
                     cv2.rectangle(ctx, (int(x / scale), int(y / scale)), (int((x + w) / scale), int((y + h) / scale)),
@@ -351,6 +419,12 @@ def main():
             if not need:
                 break
         kept = stratified_take(kept, args.per_source, lambda k_: score_of(k_["c"]), weights, rng)
+        if args.preview:
+            print(line + f" -> {dups} near-identical and {looks} look-alikes dropped -> {len(kept)} would be saved")
+            if clip is not None:
+                print("    look-alikes at --same-look: " + ", ".join(
+                    f"{lv:.2f}: {count_repeats(before, embs, lv)}" for lv in LOOK_LEVELS) + f"  (of {len(embs)})")
+            continue
         hist, saved = [0] * len(BINS), 0
         for k, item in enumerate(sorted(kept, key=lambda k_: k_["fid"])):
             fid, c, crop = item["fid"], item["c"], item["crop"]
@@ -380,7 +454,7 @@ def main():
             for bi, (lo, hi) in enumerate(BINS):
                 hist[bi] += lo <= score_of(c) < hi
         added += saved
-        print(line + f" -> {dups} near-duplicates dropped -> {saved} saved "
+        print(line + f" -> {dups} near-identical and {looks} look-alikes dropped -> {saved} saved "
               f"(detector score {', '.join(f'{lo:.2f}-{min(hi, 1):.2f}: {n}' for (lo, hi), n in zip(BINS, hist))})")
         save_meta(meta_path, meta)                                 # after every source: stopping early loses nothing
     if args.preview:

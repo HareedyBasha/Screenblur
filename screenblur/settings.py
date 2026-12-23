@@ -109,6 +109,7 @@ CLIP_VIEWS = 1                # CLIP reads each crop this many ways and averages
                               # unchanged crops are skipped. Try it with replay.py --sweep CLIP_VIEWS=1,2,3 before using it
 CLIP_VIEWS_MARGIN = 3.0       # skip the extra views when the first reading is already this decisive (woman-vs-man logit
                               # gap), so only ambiguous people cost more. 0 = always use every view
+CLIP_CLASSIFIER = False       # add what `train` learned from your labels to CLIP's woman / man score
 CLIP_SCALE = 100.0            # CLIP's logit scale; higher = more decisive probabilities
 GEAR_CLASS = True             # CLIP also asks "is this someone in a helmet / mask / combat gear?"; the more
                               # it looks like that, the less a "female" reading counts. Needs the gear prompts

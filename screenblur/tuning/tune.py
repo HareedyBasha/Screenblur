@@ -6,8 +6,8 @@
     python -m screenblur tune --verify                 (only check that the fast evaluator agrees with blur.py's own code)
 
 Needs the dataset made by collect.py and label.py (dataset\\crops, meta.json, labels.json), and the same model files
-as blur.py. It writes config.tuned.json; to use it, copy it to config.json (or start blur.py with --config
-config.tuned.json), and replay.py / eval tools read it the same way.
+as blur.py. It writes user\\config.tuned.json; to use it, copy it over user\\config.json (or start the program with
+--config user\\config.tuned.json), and replay / eval tools read it the same way.
 
 HOW IT WORKS (the short version; the README has the long one)
 
@@ -105,7 +105,7 @@ BUDGETS = {   # lhs samples, cma runs, evals per run, cv: lhs, runs, evals
 # ============================================================== the data
 class Data:
     FIELDS = ["lab", "grp", "ysc", "asc", "wb", "hb", "cw", "ch", "hw", "hh", "fdet", "fw", "fh", "fp",
-              "f0", "f1", "g", "ds", "dp", "sec_f0", "sec_f1", "sec_g", "sec_cov", "sec_emb"]
+              "f0", "f1", "g", "ds", "dp", "sec_f0", "sec_f1", "sec_g", "sec_cov", "sec_emb", "corr"]
 
     def __init__(self, **kw):
         for k, v in kw.items():
@@ -115,6 +115,8 @@ class Data:
         for k in ("sec_f0", "sec_f1", "sec_g", "sec_cov"):          # no section data: all zero (sections unused)
             if not hasattr(self, k):
                 setattr(self, k, np.zeros((self.n, nsec)))
+        if not hasattr(self, "corr"):                              # the classifier's log-odds; zero without one
+            self.corr = np.zeros(self.n)
         if not hasattr(self, "sec_emb"):
             self.sec_emb = np.zeros((self.n, nsec, 1), np.float32)
 
@@ -267,7 +269,22 @@ def build_data(folder, only_labels=("W", "M", "N")):
              dp=f("dp"), sec_f0=f("sec_f0"), sec_f1=f("sec_f1"), sec_g=f("sec_g"), sec_cov=f("sec_cov"),
              sec_emb=np.array([r["sec_emb"] for r in rows], np.float32), has_gear=body.gear is not None, has_style=body.style is not None,
              has_pres=bool(body.has_presence), anime_used=bool(meta.get("anime_used")), group_names=groups)
+    d.corr = classifier_corrections(d, body, honest=True)
     return d, body
+
+
+def classifier_corrections(data, body, honest):
+    """The classifier's log-odds for every crop (zeros when it is off). honest=True uses, for crops it was trained
+    on, the value from a model that never saw their source, so the tuner isn't graded on memorised answers.
+    honest=False is exactly what the live program computes, for --verify."""
+    model = getattr(body, "classifier", None)
+    if not cfg.CLIP_CLASSIFIER or model is None:
+        return np.zeros(data.n)
+    corr = np.array(model.correction(data.emb), np.float64)
+    if honest:
+        for i, name in enumerate(data.names):
+            corr[i] = model.honest.get(str(name), corr[i])
+    return corr
 
 
 # ============================================================== the parameter space
@@ -393,7 +410,7 @@ class Evaluator:
         # body
         crop_ok = (d.ch >= P["BODY_MIN_PX"]) & (d.cw >= P["BODY_MIN_PX"] // 2)     # the CLIP pass happens
         body_ok = crop_ok & (fx["BODY_WEIGHT_ON"])                                  # ... and the whole-body reading counts
-        p2 = sig(S * (d.f0 - d.f1))
+        p2 = sig(S * (d.f0 - d.f1) + d.corr)
         if d.has_gear and cfg.GEAR_CLASS:
             pg = combine.gear_probability(S * d.f0, S * d.f1, S * d.g, P["GEAR_BIAS"])
         else:
@@ -445,12 +462,12 @@ class Evaluator:
         pf = np.where(area[r, j] > 0, d.fp[r, j], np.nan)
         crop_ok = (d.ch >= P["BODY_MIN_PX"]) & (d.cw >= P["BODY_MIN_PX"] // 2)
 
-        def body_p(f0, f1, g):
-            p = sig(S * (f0 - f1))
+        def body_p(f0, f1, g, corr=0.0):
+            p = sig(S * (f0 - f1) + corr)
             if d.has_gear and cfg.GEAR_CLASS:
                 p = p * (1.0 - combine.gear_probability(S * f0, S * f1, S * g, P["GEAR_BIAS"]))
             return p
-        pb = np.where(crop_ok, body_p(d.f0, d.f1, d.g), np.nan)
+        pb = np.where(crop_ok, body_p(d.f0, d.f1, d.g, d.corr), np.nan)
         sec = np.full((d.n, len(sections_mod.SECTION_KEYS)), np.nan)
         for k in range(len(sections_mod.SECTION_KEYS)):
             use = crop_ok & head_ok & (d.sec_cov[:, k] > 0)
@@ -1193,13 +1210,14 @@ def run_tune(args, data=None, body=None):
             "chance_really_better": None if cv_line is None else round(cv_line[3], 3),
             "flags_used": bool(use_flags), "flags": int(len(fl["idx"])) if use_flags else 0,
             "recommended": bool(recommended)}
-    out = {"_note": "written by tune.py; copy to config.json to use (see README)", "_meta": meta}
+    out = {"_note": "written by tune.py; copy over user\\config.json to use (see README)", "_meta": meta}
     out.update(new_cfg)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=1)
     print(f"\nwrote {args.out}")
     if recommended:
-        print("Settings recommended: copy that file to config.json, or run  python -m screenblur run --config config.tuned.json")
+        print(f'Settings recommended. To use them every time:  copy "{os.path.abspath(args.out)}" "{paths.CONFIG}"\n'
+              f'Or for one run only:  python -m screenblur run --config "{os.path.abspath(args.out)}"')
     elif cv_line is not None:
         print("Settings NOT clearly better on held-out sources: the gain may be luck or overfitting. More labels from more "
               "sources are the way to a better result; keep your current settings unless you see the tuned ones help.")
@@ -1214,6 +1232,7 @@ def run_tune(args, data=None, body=None):
 # ============================================================== check against the real code
 def verify(data, body, space, rng, n_cfg=12, n_crops=150):
     """The fast evaluator vs blur.py's own pick_face / fused_p / should_blur on random configurations."""
+    data.corr = classifier_corrections(data, body, honest=False)
     ev = Evaluator(data, fixed_settings())
     idx = rng.choice(data.n, min(n_crops, data.n), replace=False)
     saved = {n: getattr(cfg, n) for n in NAMES}
@@ -1250,7 +1269,7 @@ def verify(data, body, space, rng, n_cfg=12, n_crops=150):
                     if data.hw[i] >= cfg.MIN_FACE_PX and data.hh[i] >= cfg.MIN_FACE_PX:
                         for k in range(len(sections_mod.SECTION_KEYS)):
                             if sections_mod.section_weight(k) > 0 and data.sec_cov[i, k] > 0:
-                                t.add_section_reading(k, body.score(data.sec_emb[i, k]), data.sec_cov[i, k])
+                                t.add_section_reading(k, body.score(data.sec_emb[i, k], whole=False), data.sec_cov[i, k])
                 if i in pf_chk and True:
                     pf_v, pb_v, sec_v = pf_chk[i]
                     if (t.readings and abs(t.readings[0] - pf_v) > 1e-9) or (not t.readings and not np.isnan(pf_v)) \
@@ -1281,6 +1300,7 @@ def verify(data, body, space, rng, n_cfg=12, n_crops=150):
 
 def verify_flags(data, body, space, rng, n_flags=20, n_crops=60):
     """The vectorized flag push vs ClipStage.learned_bias on the real memory code."""
+    data.corr = classifier_corrections(data, body, honest=False)
     ev = Evaluator(data, fixed_settings())
     P = space.values(space.u0)
     saved = (cfg.FEEDBACK_SIM, cfg.FEEDBACK_STRENGTH, body.memory, cfg.DEBUG_FLIPS)
@@ -1324,7 +1344,7 @@ def verify_flags(data, body, space, rng, n_flags=20, n_crops=60):
                         and data.hw[i] >= cfg.MIN_FACE_PX and data.hh[i] >= cfg.MIN_FACE_PX:
                     for k in range(len(sections_mod.SECTION_KEYS)):
                         if sections_mod.section_weight(k) > 0 and data.sec_cov[i, k] > 0:
-                            t.add_section_reading(k, body.score(data.sec_emb[i, k]), data.sec_cov[i, k])
+                            t.add_section_reading(k, body.score(data.sec_emb[i, k], whole=False), data.sec_cov[i, k])
                 t.learned = lb
                 live = bool(fusion_mod.should_blur(t)) and bool(data.ysc[i] >= P["CONF"] or (data.anime_used and data.asc[i] >= P["ANIME_CONF"]))
                 if live != bool(R.blur[i]):

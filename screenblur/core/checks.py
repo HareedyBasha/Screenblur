@@ -72,7 +72,7 @@ def check_body(body, frame, track):
                     continue
                 sub = frame[top + r0:top + r1, left:right]
                 if sub.shape[0] >= 12 and sub.shape[1] >= 12:
-                    track.add_section_reading(k, body.score(body.embed(np.ascontiguousarray(sub), views=1)), cov)
+                    track.add_section_reading(k, body.score(body.embed(np.ascontiguousarray(sub), views=1), whole=False), cov)
     else:
         p = body.p_female(crop)
     track.add_body_reading(p)
