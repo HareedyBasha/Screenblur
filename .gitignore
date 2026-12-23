@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+# downloaded / exported models
+models/
+*.onnx
+*.pt
+*.npz
+# personal files: settings, flags, screenshots, recordings
+user/
+data/
+*_analysis/
+# generated shortcuts
+blur_*.bat
