@@ -4,6 +4,7 @@
     python -m screenblur label --show all           (go through everything again, to fix mistakes)
     python -m screenblur label --show W             (only the crops labeled W, to double-check them)
     python -m screenblur label --source XBox Steam  (only the crops from these sources)
+    python -m screenblur label --mistakes           (check what tune got wrong; C confirms a label)
     python -m screenblur label --higher-than 0.9    (only crops the program finds likely to be a woman)
     python -m screenblur label --lower-than 0.3     (only crops it finds unlikely to be one)
 
@@ -127,7 +128,7 @@ def fit(img, height, max_w):
 
 
 class Labeler:
-    def __init__(self, folder, entries, store, show="unlabeled", seed=0):
+    def __init__(self, folder, entries, store, show="unlabeled", seed=0, mistakes=None):
         self.folder, self.store = folder, store
         self.session = 0                                    # labels given in this session
         by_name = {e["name"]: e for e in entries}
@@ -136,7 +137,17 @@ class Labeler:
         self.order = [e for e in round_robin(entries, seed) if self.wanted(e["name"], show) and
                       os.path.exists(os.path.join(folder, "crops", e["name"] + ".jpg"))]   # no picture, nothing to judge
         self.pos = 0
-        self.history = []                                   # names labeled this session, for undo
+        self.history = []                                   # (name, label before, confirmation before), for undo
+        self.mistakes = None                                # {name: entry of mistakes.json} in --mistakes mode
+        if mistakes is not None:
+            path = os.path.join(folder, "confirmed.json")
+            self.confirmed = LabelStore(path)               # same file format as the labels
+            # worst first; not the ones already confirmed, or relabeled since tune ran
+            todo = [m for m in mistakes if store.labels.get(m["name"]) == m["label"]
+                    and self.confirmed.labels.get(m["name"]) != m["label"]]
+            self.mistakes = {m["name"]: m for m in todo}
+            self.order = [by_name[m["name"]] for m in todo if m["name"] in by_name and
+                          os.path.exists(os.path.join(folder, "crops", m["name"] + ".jpg"))]
         self.total = len(entries)
         self.by_name = by_name
 
@@ -163,7 +174,12 @@ class Labeler:
         body[:right.shape[0], 20 + left.shape[1]:20 + left.shape[1] + right.shape[1]] = right
         lab = self.store.labels.get(e["name"])
         c = self.store.counts()
-        head = np.full((56, body.shape[1], 3), 20, np.uint8)
+        head = np.full((56 if self.mistakes is None else 80, body.shape[1], 3), 20, np.uint8)
+        if self.mistakes is not None:
+            m = self.mistakes[e["name"]]
+            why = "not detected" if m["p"] is None else f"woman score {m['p']:.2f}"
+            cv2.putText(head, f"{m['kind'].upper()} ({why}).  Press the right label, or C to confirm the current one",
+                        (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 1)
         cv2.putText(head, f"{self.pos + 1}/{len(self.order)}  {e['source']}  frame {e['frame']}  "
                           f"detector: yolo {e['yolo']:.2f} anime {e['anime']:.2f}",
                     (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 230), 1)
@@ -181,14 +197,23 @@ class Labeler:
         if key in QUIT:
             return False
         e = self.current()
-        if key in KEYS and e is not None:
-            self.store.set(e["name"], KEYS[key])
+        confirm = self.mistakes is not None and key in (ord("c"), ord("C"))
+        if (key in KEYS or confirm) and e is not None:
+            name = e["name"]
+            label = self.store.labels.get(name) if confirm else KEYS[key]
+            before = None
+            if self.mistakes is not None:
+                before = self.confirmed.labels.get(name)
+                self.confirmed.set(name, label)
+            self.history.append((name, self.store.labels.get(name), before))
+            self.store.set(name, label)
             self.session += 1
-            self.history.append(e["name"])
             self.pos += 1
         elif key in UNDO and self.history:
-            name = self.history.pop()
-            self.store.set(name, None)
+            name, label, before = self.history.pop()
+            self.store.set(name, label)                     # back to what it was, not just removed
+            if self.mistakes is not None:
+                self.confirmed.set(name, before)
             self.session = max(0, self.session - 1)
             self.pos = max(0, next((i for i, x in enumerate(self.order) if x["name"] == name), self.pos))
         elif key in BACK:
@@ -202,6 +227,7 @@ def main():
     ap = argparse.ArgumentParser(description="Label crops with one key each.")
     ap.add_argument("--dir", default=paths.DATASET)
     ap.add_argument("--show", default="unlabeled", choices=["unlabeled", "all", "W", "M", "N", "U"])
+    ap.add_argument("--mistakes", action="store_true", help="only the crops the last tune run got wrong")
     ap.add_argument("--source", nargs="+", help="only crops from these sources (video or folder names)")
     ap.add_argument("--higher-than", type=float, help="only crops with a woman probability above this (0 to 1)")
     ap.add_argument("--lower-than", type=float, help="only crops with a woman probability below this (0 to 1)")
@@ -250,7 +276,14 @@ def main():
     if os.path.exists(store.path):                           # one safety copy per start
         import shutil
         shutil.copy2(store.path, os.path.join(args.dir, "labels.backup.json"))
-    lb = Labeler(args.dir, entries, store, args.show, args.seed)
+    mistakes = None
+    if args.mistakes:
+        path = os.path.join(args.dir, "mistakes.json")
+        if not os.path.exists(path):
+            sys.exit(f"no {path}: run python -m screenblur tune first")
+        with open(path, encoding="utf-8") as f:
+            mistakes = json.load(f)
+    lb = Labeler(args.dir, entries, store, args.show, args.seed, mistakes)
     if args.source:
         known = {e["source"].lower() for e in entries}
         wanted = {s.lower() for s in args.source}

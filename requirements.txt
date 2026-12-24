@@ -1,0 +1,14 @@
+# Versions from a working install (pip freeze). Install with: python -m pip install -r requirements.txt
+# Only what the project uses directly, plus torch; pip picks everything else.
+numpy==2.5.5
+opencv-python==5.0.0.93
+dxcam[winrt]==0.3.0
+PySide6==6.12.1
+insightface==2.2
+onnx==1.23.2
+onnxruntime-directml==1.24.4; sys_platform == "win32"
+onnxslim==0.1.100
+open_clip_torch==4.3.0
+ultralytics==8.4.245
+torch==2.16.0
+torchvision==0.29.2

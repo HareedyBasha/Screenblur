@@ -781,7 +781,31 @@ def make_folds(data, k, rng):
     return [np.where(np.isin(g, f))[0] for f in folds if f], note
 
 
-def lines_of(ev, R, data, kind, n=10):
+def load_confirmed(folder):
+    """{crop name: label} you have checked with label --mistakes."""
+    try:
+        with open(os.path.join(folder, "confirmed.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_mistakes(folder, ev, R, data):
+    """Every crop these settings get wrong, the most confident first, for label --mistakes."""
+    found = []
+    for kind, label, m in (("false blur", "N", ev.N & R.blur), ("false blur", "M", ev.M & R.blur),
+                           ("miss", "W", ev.W & ~R.blur)):
+        for i in np.where(m)[0]:
+            p = float(R.p[i]) if R.detected[i] else None
+            sure = 0.0 if p is None else (1 - p if kind == "miss" else p)
+            found.append(dict(name=str(data.names[i]), label=label, kind=kind, p=p, sure=sure))
+    found.sort(key=lambda d: -d["sure"])
+    with open(os.path.join(folder, "mistakes.json"), "w", encoding="utf-8") as f:
+        json.dump(found, f, indent=0)
+    return len(found)
+
+
+def lines_of(ev, R, data, kind, n=10, confirmed=()):
     """The crops that are most confidently wrong, as text lines."""
     if kind == "false_n":
         m = ev.N & R.blur
@@ -797,7 +821,8 @@ def lines_of(ev, R, data, kind, n=10):
     out = []
     for i in idx[:n]:
         why = "not detected" if not R.detected[i] else f"p={R.p[i]:.2f}"
-        out.append(f"    {data.names[i]}  ({why}; yolo {data.ysc[i]:.2f}, anime {data.asc[i]:.2f})")
+        out.append(f"    {data.names[i]}  ({why}; yolo {data.ysc[i]:.2f}, anime {data.asc[i]:.2f})"
+                   + ("  label confirmed" if data.names[i] in confirmed else ""))
     return len(idx), out
 
 
@@ -1223,12 +1248,16 @@ def run_tune(args, data=None, body=None):
     evidence_report(ev, P, R1, data, "tuned settings")
     print_shortfall(ev, Rfin, data, args, "with flags" if use_flags else "tuned settings")
     print("\nthe most confident mistakes (check their labels first; wrong labels are common):")
+    confirmed = load_confirmed(args.dir)
     for kind, title in (("false_n", "false blurs on N (not a person)"), ("false_m", "false blurs on M (other person)"),
                         ("miss", "W not blurred")):
-        cnt, ls = lines_of(ev, Rfin, data, kind)
+        cnt, ls = lines_of(ev, Rfin, data, kind, confirmed=confirmed)
         print(f"  {title}: {cnt}")
         for l in ls:
             print(l)
+
+    n_wrong = save_mistakes(args.dir, ev, Rfin, data)
+    print(f"\nto check all {n_wrong} mistakes: python -m screenblur label --mistakes")
 
     # ---- the files
     new_cfg = {}
@@ -1258,7 +1287,6 @@ def run_tune(args, data=None, body=None):
     flags_dir = os.path.join(os.path.dirname(os.path.abspath(args.out)), "flags_tuned")
     if use_flags:
         new_cfg["FEEDBACK_SIM"] = fl["sim"]
-        import shutil
         for sub in ("blur", "unblur"):
             d_ = os.path.join(flags_dir, sub)
             if os.path.isdir(d_):
