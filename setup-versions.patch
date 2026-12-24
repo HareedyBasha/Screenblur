@@ -1,0 +1,70 @@
+diff --git a/screenblur/install/wizard.py b/screenblur/install/wizard.py
+index 6ddfae9..2bbbbe2 100644
+--- a/screenblur/install/wizard.py
++++ b/screenblur/install/wizard.py
+@@ -127,7 +127,9 @@ def fix_onnxruntime(check):
+     spec = importlib.util.find_spec("onnxruntime")       # leftovers from the mix survive an uninstall
+     for folder in (spec.submodule_search_locations or []) if spec else []:
+         shutil.rmtree(folder, ignore_errors=True)
+-    ok = run(["-m", "pip", "install", "--force-reinstall", "--no-cache-dir", "onnxruntime-directml"])
++    pins = pinned()                # numpy is pinned too: --force-reinstall would otherwise pull the newest one
++    specs = [f"{n}=={pins[n]}" if n in pins else n for n in ("onnxruntime-directml", "numpy")]
++    ok = run(["-m", "pip", "install", "--force-reinstall", "--no-cache-dir"] + specs)
+     state = onnxruntime_state()
+     if ok and state == "ok":
+         say("ok", "onnxruntime with DirectML (GPU)")
+@@ -137,14 +139,51 @@ def fix_onnxruntime(check):
+     return False
+ 
+ 
++REQUIREMENTS = os.path.join(paths.ROOT, "requirements.txt")
++
++
++def pinned():
++    """{pip name: version} for the 'name==version' lines of requirements.txt that apply to this system."""
++    pins = {}
++    try:
++        with open(REQUIREMENTS, encoding="utf-8") as f:
++            for line in f:
++                spec, _, marker = line.split("#")[0].partition(";")
++                name, eq, version = spec.partition("==")
++                if eq and ("win32" not in marker or sys.platform == "win32"):
++                    pins[name.split("[")[0].strip()] = version.strip()
++    except OSError:
++        pass
++    return pins
++
++
++def wrong_versions():
++    """Pinned packages that are missing or at another version ('+cu128' and the like are ignored)."""
++    importlib.invalidate_caches()
++    wrong = []
++    for name, version in pinned().items():
++        have = md.version(name).split("+")[0] if installed(name) else None
++        if have != version:
++            wrong.append(f"{name} {have or 'missing'} -> {version}")
++    return wrong
++
++
+ def check_packages(check):
+     print("\nPackages")
+     missing = missing_packages()
+-    if not missing:
++    wrong = wrong_versions()
++    if wrong:
++        say("MISSING" if check else "install", ", ".join(wrong))
++        if not check:
++            if not run(["-m", "pip", "install", "-r", REQUIREMENTS]):
++                say("FAILED", "pip could not install requirements.txt: read its messages above")
++            missing = missing_packages()
++    if not missing and not wrong:
+         say("ok", "all installed")
+     elif check:
+-        say("MISSING", ", ".join(missing))
+-    else:
++        if missing:
++            say("MISSING", ", ".join(missing))
++    elif missing:
+         say("install", ", ".join(missing))
+         run(["-m", "pip", "install"] + missing)
+         for name in missing_packages():

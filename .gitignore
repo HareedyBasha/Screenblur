@@ -1,7 +1,7 @@
 __pycache__/
 *.pyc
 # downloaded / exported models
-models/
+/models/
 *.onnx
 *.pt
 *.npz

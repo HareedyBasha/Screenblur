@@ -1,4 +1,4 @@
-"""A small correction to CLIP's woman / man score, learned from your own labeled crops (python -m screenblur train).
+"""A small correction to CLIP's woman / man score, learned from your own labeled crops (python -m screenblur tune).
 
     female log-odds = what the text prompts say + (embedding . w) + b
 
@@ -38,7 +38,7 @@ def load(path, direction):
     with np.load(path) as f:
         c = Classifier(f["w"], f["b"], f["direction"], [str(n) for n in f["names"]], f["honest"])
     if not c.matches(direction):
-        print("note: the classifier was trained with other prompts or another CLIP model: run train again")
+        print("note: the classifier was trained with other prompts or another CLIP model: run tune again")
         return None
     return c
 

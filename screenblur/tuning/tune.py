@@ -44,6 +44,7 @@ import datetime
 import json
 import math
 import os
+import shutil
 import sys
 import time
 
@@ -901,6 +902,10 @@ def main():
     ap.add_argument("--section-tol", type=float, default=0.01,
                     help="a body section stays on only if it adds at least this much to the score (default 0.01), "
                          "because each section in use costs one CLIP pass per body check")
+    ap.add_argument("--classifier", default="auto", choices=["auto", "off", "on"],
+                    help="train a classifier on your labels and compare with it off and on (default auto: used only if "
+                         "it helps on unseen sources)")
+    ap.add_argument("--test", help="a labeled folder that nothing is tuned on, for a final current / new comparison")
     ap.add_argument("--flags", default="auto", choices=["auto", "off"],
                     help="second stage: also pick crops to flag (default auto: used only if it demonstrably helps)")
     ap.add_argument("--max-flags", type=int, default=60, help="most crops the flag stage may pick (default 60)")
@@ -965,6 +970,28 @@ def check_start_point(base, tuned_path):
           f"{tuned_path}\n")
 
 
+def held_back_report(args, body, data, current, tuned, trained):
+    """Current against new settings on a labeled folder that nothing was tuned or trained on (flags not included)."""
+    test, _ = build_data(args.test)
+    same = set(test.group_names) & set(data.group_names)
+    if same:
+        print("WARNING: these held-back sources were also tuned on: " + ", ".join(sorted(same)))
+    fixed = fixed_settings()
+    live = classifier_corrections(test, body, honest=False)              # as the current config runs
+    before = Evaluator(test, fixed, args.fp_weight, args.n_weight).run(current).blur
+    if trained:
+        test.corr = np.where(test.hb >= cfg.BODY_MIN_PX, trained[1].correction(test.emb), 0.0) if trained[0] \
+            else np.zeros(test.n)
+    else:
+        test.corr = live
+    after = Evaluator(test, fixed, args.fp_weight, args.n_weight).run(tuned).blur
+    print(f"\nON THE HELD-BACK FOLDER ({test.n} crops)\n  {'':<32}{'current':>10}{'new':>10}")
+    for name, k, wrong in (("women not blurred", 0, False), ("men blurred", 1, True), ("non-people blurred", 2, True)):
+        rows = test.lab == k
+        print(f"  {name + f' (of {int(rows.sum())})':<32}{int((before[rows] == wrong).sum()):>10}"
+              f"{int((after[rows] == wrong).sum()):>10}")
+
+
 def run_tune(args, data=None, body=None):
     rng = np.random.default_rng(args.seed)
     if data is None:
@@ -1003,10 +1030,20 @@ def run_tune(args, data=None, body=None):
     s0 = ev.summary(R0)
     print(f"\ncurrent settings: match rate {100 * mrate(data.lab, R0.blur):.1f}%   ({fmt_rates(s0)})")
 
+    tols = {i: getattr(args, "section_tol", 0.01) for i, n in enumerate(NAMES) if n in SECTION_PARAMS}
+    current_blur = R0.blur.copy()
+
+    # ---- stage 0: the classifier (before the settings, so that they are tuned for whichever wins)
+    trained = None
+    if args.classifier != "off":
+        from screenblur.tuning import classify
+        trained = classify.stage(data, body, act_names, fixed, budget, args, tols)
+        if trained:
+            data.corr = trained[2] if trained[0] else np.zeros(data.n)
+
     # ---- stage 1: the settings
     print("\nstage 1: searching the settings ...")
     u, v, obj = optimize(ev, space, budget, rng, tag="[all data]")
-    tols = {i: getattr(args, "section_tol", 0.01) for i, n in enumerate(NAMES) if n in SECTION_PARAMS}
     u, v = prune(obj, u, space.u0, space.active, args.prune_tol, tols)
     P = space.values(u)
     R1 = ev.run(P)
@@ -1025,10 +1062,11 @@ def run_tune(args, data=None, body=None):
     # ---- honest check: tune on some sources, test on the others
     oof_tuned = np.zeros(data.n, bool)
     oof_flag = np.zeros(data.n, bool)
-    oof_base = R0.blur.copy()
+    oof_base = current_blur
     cv_note, cv_ok = "", False
     if not args.no_cv:
-        folds, cv_note = make_folds(data, args.folds, rng)
+        # its own generator: the groups depend on the data and --seed only, not on how the search went
+        folds, cv_note = make_folds(data, args.folds, np.random.default_rng(args.seed))
         print(f"\ncross-validation: {len(folds)} folds of whole sources" + (f" ({cv_note})" if cv_note else ""))
         covered = np.zeros(data.n, bool)
         evfull = Evaluator(data, fixed, fpw, nw)
@@ -1185,6 +1223,15 @@ def run_tune(args, data=None, body=None):
         new_cfg["CONF_LOW"] = round(min(cfg.CONF_LOW, new_cfg["CONF"] * 0.5), 3)
     if "ANIME_CONF" in new_cfg:
         new_cfg["ANIME_CONF_LOW"] = round(min(cfg.ANIME_CONF_LOW, new_cfg["ANIME_CONF"] * 0.5), 3)
+    if trained:
+        new_cfg["CLIP_CLASSIFIER"] = bool(trained[0])
+        if trained[0]:
+            if os.path.exists(paths.CLASSIFIER):
+                shutil.copy2(paths.CLASSIFIER, paths.CLASSIFIER + ".bak")
+            paths.ensure_dirs()
+            trained[1].save(paths.CLASSIFIER)
+    if args.test:
+        held_back_report(args, body, data, base, P, trained)
     flags_dir = os.path.join(os.path.dirname(os.path.abspath(args.out)), "flags_tuned")
     if use_flags:
         new_cfg["FEEDBACK_SIM"] = fl["sim"]

@@ -102,6 +102,20 @@ def round_robin(entries, seed=0):
     return out
 
 
+def move_unlabeled(folder, entries, labels):
+    """Move the pictures of unlabeled crops to <folder>/removed (nothing is deleted). Returns how many crops moved."""
+    moved = 0
+    for sub in ("crops", "context"):
+        dest = os.path.join(folder, "removed", sub)
+        os.makedirs(dest, exist_ok=True)
+        for e in entries:
+            path = os.path.join(folder, sub, e["name"] + ".jpg")
+            if e["name"] not in labels and os.path.exists(path):
+                os.replace(path, os.path.join(dest, e["name"] + ".jpg"))
+                moved += sub == "crops"
+    return moved
+
+
 def fit(img, height, max_w):
     h, w = img.shape[:2]
     s = min(height / h, max_w / w)
@@ -189,6 +203,8 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="stop by itself after labeling this many crops (a session)")
     ap.add_argument("--drop-missing", action="store_true",
                     help="remove entries (and their labels) whose crop picture is missing, then exit")
+    ap.add_argument("--remove-unlabeled", action="store_true",
+                    help="move unlabeled crops to <dir>\\removed, drop them and any missing ones from the list, then exit")
     args = ap.parse_args()
     meta_path = os.path.join(args.dir, "meta.json")
     if not os.path.exists(meta_path):
@@ -201,7 +217,12 @@ def main():
     entries = meta["entries"]
     store = LabelStore(os.path.join(args.dir, "labels.json"))
     gone = [e for e in entries if not os.path.exists(os.path.join(args.dir, "crops", e["name"] + ".jpg"))]
-    if args.drop_missing:
+    if args.remove_unlabeled:
+        if not store.labels:
+            sys.exit("nothing is labeled yet, so this would remove every crop: stopped")
+        print(f"{move_unlabeled(args.dir, entries, store.labels)} unlabeled crops moved to {os.path.join(args.dir, 'removed')}")
+        gone = [e for e in entries if not os.path.exists(os.path.join(args.dir, "crops", e["name"] + ".jpg"))]
+    if args.drop_missing or args.remove_unlabeled:
         if not gone:
             sys.exit("nothing to drop: every entry has its picture")
         names = {e["name"] for e in gone}

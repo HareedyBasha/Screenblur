@@ -9,6 +9,8 @@ Inputs can be any mix of:
   - a folder made by the record hotkey (recordings\\<time>, has a meta.json)
   - a video file (.mp4 .mkv .avi .mov .webm)
   - a folder of screenshots (.png .jpg .jpeg .webp); one folder counts as one source
+  - any folder is searched with its subfolders (--no-recursive: only itself): each video in it is its own source,
+    and the pictures directly inside a folder are one more. Wildcards like D:\\clips\\*.mp4 work too
   - a single picture
 
 It runs the person detector (YOLO) and the anime detector at a low confidence, so that it finds
@@ -37,6 +39,7 @@ not tuned on, so use a variety of sources: several games, store pages, different
 "Choosing sources").
 """
 import argparse
+import glob
 import json
 import os
 import random
@@ -95,11 +98,11 @@ def save_meta(path, meta):
     os.replace(tmp, path)
 
 
-def iter_frames(path, fps, start=0.0, end=0.0):
+def iter_frames(path, fps, start=0.0, end=0.0, name=None):
     """Yield (source, frame_id, rgb_frame) sampled at about `fps` frames per second, between start and end seconds
     (end 0 = to the end). The same call always yields the same frames, so a second pass can find them again."""
     if os.path.isdir(path):
-        name = os.path.basename(os.path.normpath(path))
+        name = name or os.path.basename(os.path.normpath(path))
         meta_file = os.path.join(path, "meta.json")
         if os.path.exists(meta_file):                         # a recording made with the record hotkey
             with open(meta_file) as f:
@@ -128,7 +131,7 @@ def iter_frames(path, fps, start=0.0, end=0.0):
             return
         src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         step = max(1, int(round(src_fps / fps)))
-        name, i = os.path.splitext(os.path.basename(path))[0], 0
+        name, i = name or os.path.splitext(os.path.basename(path))[0], 0
         if start > 0:
             i = int(start * src_fps)
             cap.set(cv2.CAP_PROP_POS_FRAMES, i)
@@ -149,6 +152,71 @@ def iter_frames(path, fps, start=0.0, end=0.0):
             yield os.path.basename(os.path.dirname(os.path.abspath(path))), 0, cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     else:
         print(f"skipping {path}: not a recording folder, picture folder, video or picture")
+
+
+def expand_inputs(inputs, recursive=True):
+    """Turn what was typed into the units to read: wildcards expanded; a folder searched for recordings, videos and
+    pictures. Each unit becomes one source (a video; a folder's pictures; a recording)."""
+    units = []
+
+    def walk(d):
+        if os.path.exists(os.path.join(d, "meta.json")):           # a recording from the record hotkey
+            units.append(d)
+            return
+        names = sorted(os.listdir(d))
+        if any(f.lower().endswith(IMAGE_EXT) for f in names):
+            units.append(d)                                        # the pictures directly in it: one source
+        for f in names:
+            p = os.path.join(d, f)
+            if os.path.isfile(p) and f.lower().endswith(VIDEO_EXT):
+                units.append(p)                                    # each video: a source of its own
+        if recursive:
+            for f in names:
+                if os.path.isdir(os.path.join(d, f)):
+                    walk(os.path.join(d, f))
+
+    for item in inputs:
+        matches = sorted(glob.glob(item)) if any(c in item for c in "*?[") and not os.path.exists(item) else [item]
+        if not matches:
+            print(f"nothing matches {item}")
+        for p in matches:
+            if os.path.isdir(p):
+                n0 = len(units)
+                walk(p)
+                if len(units) == n0:
+                    print(f"nothing to read in {p} (no videos, pictures or recording)")
+            elif os.path.exists(p):
+                units.append(p)
+            else:
+                print(f"not found: {p}")
+    seen, out = set(), []
+    for u in units:
+        k = os.path.normcase(os.path.abspath(u))
+        if k not in seen:
+            seen.add(k)
+            out.append(u)
+    return out
+
+
+def unit_names(units):
+    """A source name per unit: the video's file name or the folder's name; folder names are added where two clash."""
+    def base(u):
+        if os.path.isdir(u):
+            return os.path.basename(os.path.normpath(u))
+        if u.lower().endswith(VIDEO_EXT):
+            return os.path.splitext(os.path.basename(u))[0]
+        return os.path.basename(os.path.dirname(os.path.abspath(u)))      # a single picture: its folder
+    names = {u: base(u) for u in units}
+    clash = {}
+    for u in units:
+        if os.path.isdir(u) or u.lower().endswith(VIDEO_EXT):
+            clash.setdefault(names[u], []).append(u)
+    for n, us in clash.items():
+        if len(us) > 1:
+            for u in us:
+                parent = os.path.basename(os.path.dirname(os.path.normpath(os.path.abspath(u))))
+                names[u] = f"{parent}_{n}"
+    return names
 
 
 def candidates_for(frame, person_sess, anime, min_h):
@@ -297,6 +365,7 @@ def main():
                          "(default 0.95; lower drops more; 0 turns it off)")
     ap.add_argument("--show-dropped", action="store_true",
                     help="save each dropped look-alike beside the crop it matched, in <dir>\\dropped\\")
+    ap.add_argument("--no-recursive", action="store_true", help="for folders: don't look in subfolders")
     ap.add_argument("--max-frames", type=int, default=0,
                     help="stop after this many frames per source (default 0 = the whole video)")
     ap.add_argument("--preview", action="store_true", help="detect and report what would be kept; save nothing")
@@ -335,8 +404,13 @@ def main():
 
     # ---- pass 1: detect on the sampled frames; keep only the boxes (no pictures), so memory stays small
     sources = {}
-    for path in args.inputs:
-        for name, fid, frame in iter_frames(path, args.fps, args.start, args.end):
+    units = expand_inputs(args.inputs, not args.no_recursive)
+    names = unit_names(units)
+    n_vid = sum(1 for u in units if u.lower().endswith(VIDEO_EXT) and os.path.isfile(u))
+    print(f"found {n_vid} videos, {sum(1 for u in units if os.path.isdir(u))} picture folders / recordings, "
+          f"{sum(1 for u in units if os.path.isfile(u)) - n_vid} single pictures")
+    for path in units:
+        for name, fid, frame in iter_frames(path, args.fps, args.start, args.end, names[path]):
             src = sources.setdefault(name, {"paths": [], "frames": [], "boxes": 0, "small": 0, "capped": False})
             if path not in src["paths"]:
                 src["paths"].append(path)
