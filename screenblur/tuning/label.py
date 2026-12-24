@@ -3,6 +3,9 @@
     python -m screenblur label                      (labels the crops that have no label yet)
     python -m screenblur label --show all           (go through everything again, to fix mistakes)
     python -m screenblur label --show W             (only the crops labeled W, to double-check them)
+    python -m screenblur label --source XBox Steam  (only the crops from these sources)
+    python -m screenblur label --higher-than 0.9    (only crops the program finds likely to be a woman)
+    python -m screenblur label --lower-than 0.3     (only crops it finds unlikely to be one)
 
 For each crop you see the crop itself (what the program judges) and, on the right, the whole frame with the box
 outlined in yellow (to judge hard ones: armor, busts, people in the background).
@@ -199,6 +202,9 @@ def main():
     ap = argparse.ArgumentParser(description="Label crops with one key each.")
     ap.add_argument("--dir", default=paths.DATASET)
     ap.add_argument("--show", default="unlabeled", choices=["unlabeled", "all", "W", "M", "N", "U"])
+    ap.add_argument("--source", nargs="+", help="only crops from these sources (video or folder names)")
+    ap.add_argument("--higher-than", type=float, help="only crops with a woman probability above this (0 to 1)")
+    ap.add_argument("--lower-than", type=float, help="only crops with a woman probability below this (0 to 1)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0, help="stop by itself after labeling this many crops (a session)")
     ap.add_argument("--drop-missing", action="store_true",
@@ -245,6 +251,25 @@ def main():
         import shutil
         shutil.copy2(store.path, os.path.join(args.dir, "labels.backup.json"))
     lb = Labeler(args.dir, entries, store, args.show, args.seed)
+    if args.source:
+        known = {e["source"].lower() for e in entries}
+        wanted = {s.lower() for s in args.source}
+        if wanted - known:
+            left = {}
+            for e in entries:
+                left[e["source"]] = left.get(e["source"], 0) + (e["name"] not in store.labels)
+            sys.exit("no such source: " + ", ".join(sorted(wanted - known)) + "\nsources (unlabeled crops):\n"
+                     + "\n".join(f"  {s} ({n})" for s, n in sorted(left.items())))
+        lb.order = [e for e in lb.order if e["source"].lower() in wanted]
+    if lb.order and (args.higher_than is not None or args.lower_than is not None):
+        from screenblur.tuning import tune                  # loads the models, so only when asked for
+        probs = tune.woman_probabilities(args.dir, lb.order)
+        lo = -1.0 if args.higher_than is None else args.higher_than
+        hi = 2.0 if args.lower_than is None else args.lower_than
+        unread = sum(1 for e in lb.order if e["name"] not in probs)
+        lb.order = [e for e in lb.order if e["name"] in probs and lo < probs[e["name"]] < hi]
+        if unread:
+            print(f"{unread} crops have no face or body reading, so they are not included")
     done = sum(store.counts().values())
     print(f"{'resuming: ' if done else ''}{len(entries)} crops, {done} labeled, {len(lb.order)} to go"
           f"{f' (this session stops after {args.limit})' if args.limit else ''}. "

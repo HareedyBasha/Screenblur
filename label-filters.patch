@@ -1,0 +1,145 @@
+diff --git a/screenblur/tuning/label.py b/screenblur/tuning/label.py
+index c1e4475..03321bb 100644
+--- a/screenblur/tuning/label.py
++++ b/screenblur/tuning/label.py
+@@ -3,6 +3,9 @@
+     python -m screenblur label                      (labels the crops that have no label yet)
+     python -m screenblur label --show all           (go through everything again, to fix mistakes)
+     python -m screenblur label --show W             (only the crops labeled W, to double-check them)
++    python -m screenblur label --source XBox Steam  (only the crops from these sources)
++    python -m screenblur label --higher-than 0.9    (only crops the program finds likely to be a woman)
++    python -m screenblur label --lower-than 0.3     (only crops it finds unlikely to be one)
+ 
+ For each crop you see the crop itself (what the program judges) and, on the right, the whole frame with the box
+ outlined in yellow (to judge hard ones: armor, busts, people in the background).
+@@ -199,6 +202,9 @@ def main():
+     ap = argparse.ArgumentParser(description="Label crops with one key each.")
+     ap.add_argument("--dir", default=paths.DATASET)
+     ap.add_argument("--show", default="unlabeled", choices=["unlabeled", "all", "W", "M", "N", "U"])
++    ap.add_argument("--source", nargs="+", help="only crops from these sources (video or folder names)")
++    ap.add_argument("--higher-than", type=float, help="only crops with a woman probability above this (0 to 1)")
++    ap.add_argument("--lower-than", type=float, help="only crops with a woman probability below this (0 to 1)")
+     ap.add_argument("--seed", type=int, default=0)
+     ap.add_argument("--limit", type=int, default=0, help="stop by itself after labeling this many crops (a session)")
+     ap.add_argument("--drop-missing", action="store_true",
+@@ -245,6 +251,25 @@ def main():
+         import shutil
+         shutil.copy2(store.path, os.path.join(args.dir, "labels.backup.json"))
+     lb = Labeler(args.dir, entries, store, args.show, args.seed)
++    if args.source:
++        known = {e["source"].lower() for e in entries}
++        wanted = {s.lower() for s in args.source}
++        if wanted - known:
++            left = {}
++            for e in entries:
++                left[e["source"]] = left.get(e["source"], 0) + (e["name"] not in store.labels)
++            sys.exit("no such source: " + ", ".join(sorted(wanted - known)) + "\nsources (unlabeled crops):\n"
++                     + "\n".join(f"  {s} ({n})" for s, n in sorted(left.items())))
++        lb.order = [e for e in lb.order if e["source"].lower() in wanted]
++    if lb.order and (args.higher_than is not None or args.lower_than is not None):
++        from screenblur.tuning import tune                  # loads the models, so only when asked for
++        probs = tune.woman_probabilities(args.dir, lb.order)
++        lo = -1.0 if args.higher_than is None else args.higher_than
++        hi = 2.0 if args.lower_than is None else args.lower_than
++        unread = sum(1 for e in lb.order if e["name"] not in probs)
++        lb.order = [e for e in lb.order if e["name"] in probs and lo < probs[e["name"]] < hi]
++        if unread:
++            print(f"{unread} crops have no face or body reading, so they are not included")
+     done = sum(store.counts().values())
+     print(f"{'resuming: ' if done else ''}{len(entries)} crops, {done} labeled, {len(lb.order)} to go"
+           f"{f' (this session stops after {args.limit})' if args.limit else ''}. "
+diff --git a/screenblur/tuning/tune.py b/screenblur/tuning/tune.py
+index f8a583f..4840261 100644
+--- a/screenblur/tuning/tune.py
++++ b/screenblur/tuning/tune.py
+@@ -145,10 +145,10 @@ def feature_signature(body):
+                        "sec": [cfg.BODY_SECTION_EDGES, cfg.SECTION_FACE_CONF, cfg.SECTION_MIN_COV, cfg.SECTION_PAD]})
+ 
+ 
+-def extract_features(folder, entries, face, body):
++def extract_features(folder, entries, face, body, cache_name="features.npz"):
+     """Run the face model and CLIP on every crop once; cache the raw outputs."""
+     import cv2
+-    cache_path = os.path.join(folder, "features.npz")
++    cache_path = os.path.join(folder, cache_name)
+     sig_now = feature_signature(body)
+     cache = {}
+     if os.path.exists(cache_path):
+@@ -216,7 +216,8 @@ def extract_features(folder, entries, face, body):
+     return rows
+ 
+ 
+-def build_data(folder, only_labels=("W", "M", "N")):
++def build_data(folder, only_labels=("W", "M", "N"), entries=None, cache_name="features.npz"):
++    """The labeled crops and their readings. Or exactly `entries`, labeled or not (their .lab then means nothing)."""
+     mp = os.path.join(folder, "meta.json")
+     if not os.path.exists(mp):
+         crops = os.path.join(folder, "crops")
+@@ -227,11 +228,15 @@ def build_data(folder, only_labels=("W", "M", "N")):
+     with open(mp) as f:
+         meta = json.load(f)
+     lp = os.path.join(folder, "labels.json")
+-    if not os.path.exists(lp):
++    given = entries is not None
++    if not given and not os.path.exists(lp):
+         sys.exit("no labels.json: run python -m screenblur label first")
+-    with open(lp) as f:
+-        labels = json.load(f)
+-    entries = [e for e in meta["entries"] if labels.get(e["name"]) in only_labels]
++    labels = {}
++    if os.path.exists(lp):
++        with open(lp, encoding="utf-8") as f:
++            labels = json.load(f)
++    if not given:
++        entries = [e for e in meta["entries"] if labels.get(e["name"]) in only_labels]
+     def has_picture(e):
+         p = os.path.join(folder, "crops", e["name"] + ".jpg")
+         return os.path.exists(p) and os.path.getsize(p) > 0
+@@ -246,11 +251,14 @@ def build_data(folder, only_labels=("W", "M", "N")):
+               "python -m screenblur label --drop-missing  and collect those sources again)")
+         names = {e["name"] for e in gone}
+         entries = [e for e in entries if e["name"] not in names]
+-    c = {k: sum(1 for e in entries if labels[e["name"]] == k) for k in "WMN"}
+-    print(f"dataset: {len(entries)} labeled crops  (W {c['W']}, M {c['M']}, N {c['N']}; "
+-          f"{sum(1 for v in labels.values() if v == 'U')} unsure skipped) from "
+-          f"{len({e['source'] for e in entries})} sources")
+-    if c["W"] < 5 or c["M"] + c["N"] < 5:
++    c = {k: sum(1 for e in entries if labels.get(e["name"]) == k) for k in "WMN"}
++    if given:
++        print(f"scoring {len(entries)} crops")
++    else:
++        print(f"dataset: {len(entries)} labeled crops  (W {c['W']}, M {c['M']}, N {c['N']}; "
++              f"{sum(1 for v in labels.values() if v == 'U')} unsure skipped) from "
++              f"{len({e['source'] for e in entries})} sources")
++    if not given and (c["W"] < 5 or c["M"] + c["N"] < 5):
+         sys.exit("need at least a handful of W and of M/N labels (a few dozen each is a start)")
+     print("loading models ...")
+     face = face_mod.FaceStage("cpu", 3)
+@@ -260,10 +268,10 @@ def build_data(folder, only_labels=("W", "M", "N")):
+         sys.exit("tune needs the CLIP body stage (python -m screenblur build-clip)")
+     if abs(meta.get("head_fraction", cfg.HEAD_FRACTION) - cfg.HEAD_FRACTION) > 1e-9:
+         print("warning: HEAD_FRACTION differs from when the crops were collected; it is not tuned")
+-    rows = extract_features(folder, entries, face, body)
++    rows = extract_features(folder, entries, face, body, cache_name)
+     groups = sorted({e["source"] for e in entries})
+     f = lambda key: np.array([r[key] for r in rows], np.float64)
+-    d = Data(names=np.array([e["name"] for e in entries]), lab=np.array([LAB[labels[e["name"]]] for e in entries]),
++    d = Data(names=np.array([e["name"] for e in entries]), lab=np.array([LAB.get(labels.get(e["name"]), 0) for e in entries]),
+              grp=np.array([groups.index(e["source"]) for e in entries]), emb=np.array([r["emb"] for r in rows]),
+              ysc=f("ysc"), asc=f("asc"), wb=f("wb"), hb=f("hb"), cw=f("cw"), ch=f("ch"), hw=f("hw"), hh=f("hh"),
+              fdet=f("fdet"), fw=f("fw"), fh=f("fh"), fp=f("fp"), f0=f("f0"), f1=f("f1"), g=f("g"), ds=f("ds"),
+@@ -274,6 +282,14 @@ def build_data(folder, only_labels=("W", "M", "N")):
+     return d, body
+ 
+ 
++def woman_probabilities(folder, entries):
++    """{crop name: how likely the program, with the current settings, finds it is a woman}. Crops with no face and
++    no body reading are left out. Flag memory is not included."""
++    data, _ = build_data(folder, entries=entries, cache_name="features_label.npz")
++    r = Evaluator(data, fixed_settings()).run({n: getattr(cfg, n) for n in NAMES})
++    return {str(n): float(p) for n, p, ok in zip(data.names, r.p, r.has_parts) if ok}
++
++
+ def classifier_corrections(data, body, honest):
+     """The classifier's log-odds for every crop (zeros when it is off). honest=True uses, for crops it was trained
+     on, the value from a model that never saw their source, so the tuner isn't graded on memorised answers.

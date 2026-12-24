@@ -145,21 +145,21 @@ def feature_signature(body):
                        "sec": [cfg.BODY_SECTION_EDGES, cfg.SECTION_FACE_CONF, cfg.SECTION_MIN_COV, cfg.SECTION_PAD]})
 
 
-def extract_features(folder, entries, face, body):
+def extract_features(folder, entries, face, body, cache_name="features.npz"):
     """Run the face model and CLIP on every crop once; cache the raw outputs."""
     import cv2
-    cache_path = os.path.join(folder, "features.npz")
+    cache_path = os.path.join(folder, cache_name)
     sig_now = feature_signature(body)
     cache = {}
     if os.path.exists(cache_path):
         try:
             c = np.load(cache_path, allow_pickle=False)
             if str(c["sig"]) == sig_now:
+                # read each array once: every c[k] unpacks the whole array again, and c[k][i] keeps that copy alive
+                saved = {k: c[k] for k in ["ysc", "asc", "wb", "hb", "cw", "ch", "hw", "hh", "fdet", "fw", "fh", "fp",
+                                           "f0", "f1", "g", "ds", "dp", "emb", "sec_f0", "sec_f1", "sec_g", "sec_cov", "sec_emb"]}
                 for i, (n, st) in enumerate(zip(c["names"], c["stamps"])):
-                    cache[(str(n), int(st))] = {k: c[k][i] for k in
-                                                ["ysc", "asc", "wb", "hb", "cw", "ch", "hw", "hh", "fdet", "fw", "fh", "fp",
-                                                 "f0", "f1", "g", "ds", "dp", "emb", "sec_f0", "sec_f1", "sec_g", "sec_cov",
-                                                 "sec_emb"]}
+                    cache[(str(n), int(st))] = {k: a[i] for k, a in saved.items()}
             else:
                 print("features: models or settings changed since the cache was made; reading the crops again")
         except Exception:
@@ -211,12 +211,20 @@ def extract_features(folder, entries, face, body):
                "sig": np.array(sig_now)}
         for key in rows[0]:
             out[key] = np.array([r[key] for r in rows])
+        names_now = {e["name"] for e in entries}                  # keep what was saved for crops not asked for now
+        other = [(k, v) for k, v in cache.items() if k[0] not in names_now]
+        if other:
+            out["names"] = np.concatenate([out["names"], np.array([k[0] for k, _ in other])])
+            out["stamps"] = np.concatenate([out["stamps"], np.array([k[1] for k, _ in other], np.int64)])
+            for key in rows[0]:
+                out[key] = np.concatenate([out[key], np.array([v[key] for _, v in other])])
         np.savez(cache_path, **out)
         print(f"features: {new} crops read, {len(entries) - new} reused ({time.time() - t0:.0f} s)")
     return rows
 
 
-def build_data(folder, only_labels=("W", "M", "N")):
+def build_data(folder, only_labels=("W", "M", "N"), entries=None, cache_name="features.npz"):
+    """The labeled crops and their readings. Or exactly `entries`, labeled or not (their .lab then means nothing)."""
     mp = os.path.join(folder, "meta.json")
     if not os.path.exists(mp):
         crops = os.path.join(folder, "crops")
@@ -227,11 +235,15 @@ def build_data(folder, only_labels=("W", "M", "N")):
     with open(mp) as f:
         meta = json.load(f)
     lp = os.path.join(folder, "labels.json")
-    if not os.path.exists(lp):
+    given = entries is not None
+    if not given and not os.path.exists(lp):
         sys.exit("no labels.json: run python -m screenblur label first")
-    with open(lp) as f:
-        labels = json.load(f)
-    entries = [e for e in meta["entries"] if labels.get(e["name"]) in only_labels]
+    labels = {}
+    if os.path.exists(lp):
+        with open(lp, encoding="utf-8") as f:
+            labels = json.load(f)
+    if not given:
+        entries = [e for e in meta["entries"] if labels.get(e["name"]) in only_labels]
     def has_picture(e):
         p = os.path.join(folder, "crops", e["name"] + ".jpg")
         return os.path.exists(p) and os.path.getsize(p) > 0
@@ -246,11 +258,14 @@ def build_data(folder, only_labels=("W", "M", "N")):
               "python -m screenblur label --drop-missing  and collect those sources again)")
         names = {e["name"] for e in gone}
         entries = [e for e in entries if e["name"] not in names]
-    c = {k: sum(1 for e in entries if labels[e["name"]] == k) for k in "WMN"}
-    print(f"dataset: {len(entries)} labeled crops  (W {c['W']}, M {c['M']}, N {c['N']}; "
-          f"{sum(1 for v in labels.values() if v == 'U')} unsure skipped) from "
-          f"{len({e['source'] for e in entries})} sources")
-    if c["W"] < 5 or c["M"] + c["N"] < 5:
+    c = {k: sum(1 for e in entries if labels.get(e["name"]) == k) for k in "WMN"}
+    if given:
+        print(f"scoring {len(entries)} crops")
+    else:
+        print(f"dataset: {len(entries)} labeled crops  (W {c['W']}, M {c['M']}, N {c['N']}; "
+              f"{sum(1 for v in labels.values() if v == 'U')} unsure skipped) from "
+              f"{len({e['source'] for e in entries})} sources")
+    if not given and (c["W"] < 5 or c["M"] + c["N"] < 5):
         sys.exit("need at least a handful of W and of M/N labels (a few dozen each is a start)")
     print("loading models ...")
     face = face_mod.FaceStage("cpu", 3)
@@ -260,10 +275,10 @@ def build_data(folder, only_labels=("W", "M", "N")):
         sys.exit("tune needs the CLIP body stage (python -m screenblur build-clip)")
     if abs(meta.get("head_fraction", cfg.HEAD_FRACTION) - cfg.HEAD_FRACTION) > 1e-9:
         print("warning: HEAD_FRACTION differs from when the crops were collected; it is not tuned")
-    rows = extract_features(folder, entries, face, body)
+    rows = extract_features(folder, entries, face, body, cache_name)
     groups = sorted({e["source"] for e in entries})
     f = lambda key: np.array([r[key] for r in rows], np.float64)
-    d = Data(names=np.array([e["name"] for e in entries]), lab=np.array([LAB[labels[e["name"]]] for e in entries]),
+    d = Data(names=np.array([e["name"] for e in entries]), lab=np.array([LAB.get(labels.get(e["name"]), 0) for e in entries]),
              grp=np.array([groups.index(e["source"]) for e in entries]), emb=np.array([r["emb"] for r in rows]),
              ysc=f("ysc"), asc=f("asc"), wb=f("wb"), hb=f("hb"), cw=f("cw"), ch=f("ch"), hw=f("hw"), hh=f("hh"),
              fdet=f("fdet"), fw=f("fw"), fh=f("fh"), fp=f("fp"), f0=f("f0"), f1=f("f1"), g=f("g"), ds=f("ds"),
@@ -272,6 +287,14 @@ def build_data(folder, only_labels=("W", "M", "N")):
              has_pres=bool(body.has_presence), anime_used=bool(meta.get("anime_used")), group_names=groups)
     d.corr = classifier_corrections(d, body, honest=True)
     return d, body
+
+
+def woman_probabilities(folder, entries):
+    """{crop name: how likely the program, with the current settings, finds it is a woman}. Crops with no face and
+    no body reading are left out. Flag memory is not included."""
+    data, _ = build_data(folder, entries=entries, cache_name="features_label.npz")
+    r = Evaluator(data, fixed_settings()).run({n: getattr(cfg, n) for n in NAMES})
+    return {str(n): float(p) for n, p, ok in zip(data.names, r.p, r.has_parts) if ok}
 
 
 def classifier_corrections(data, body, honest):

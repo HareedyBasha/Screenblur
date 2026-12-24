@@ -1,0 +1,18 @@
+diff --git a/screenblur/tuning/tune.py b/screenblur/tuning/tune.py
+index 4840261..b6094df 100644
+--- a/screenblur/tuning/tune.py
++++ b/screenblur/tuning/tune.py
+@@ -211,6 +211,13 @@ def extract_features(folder, entries, face, body, cache_name="features.npz"):
+                "sig": np.array(sig_now)}
+         for key in rows[0]:
+             out[key] = np.array([r[key] for r in rows])
++        names_now = {e["name"] for e in entries}                  # keep what was saved for crops not asked for now
++        other = [(k, v) for k, v in cache.items() if k[0] not in names_now]
++        if other:
++            out["names"] = np.concatenate([out["names"], np.array([k[0] for k, _ in other])])
++            out["stamps"] = np.concatenate([out["stamps"], np.array([k[1] for k, _ in other], np.int64)])
++            for key in rows[0]:
++                out[key] = np.concatenate([out[key], np.array([v[key] for _, v in other])])
+         np.savez(cache_path, **out)
+         print(f"features: {new} crops read, {len(entries) - new} reused ({time.time() - t0:.0f} s)")
+     return rows

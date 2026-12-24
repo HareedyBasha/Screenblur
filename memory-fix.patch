@@ -1,0 +1,20 @@
+diff --git a/screenblur/tuning/tune.py b/screenblur/tuning/tune.py
+index b6094df..723ee3e 100644
+--- a/screenblur/tuning/tune.py
++++ b/screenblur/tuning/tune.py
+@@ -155,11 +155,11 @@ def extract_features(folder, entries, face, body, cache_name="features.npz"):
+         try:
+             c = np.load(cache_path, allow_pickle=False)
+             if str(c["sig"]) == sig_now:
++                # read each array once: every c[k] unpacks the whole array again, and c[k][i] keeps that copy alive
++                saved = {k: c[k] for k in ["ysc", "asc", "wb", "hb", "cw", "ch", "hw", "hh", "fdet", "fw", "fh", "fp",
++                                           "f0", "f1", "g", "ds", "dp", "emb", "sec_f0", "sec_f1", "sec_g", "sec_cov", "sec_emb"]}
+                 for i, (n, st) in enumerate(zip(c["names"], c["stamps"])):
+-                    cache[(str(n), int(st))] = {k: c[k][i] for k in
+-                                                ["ysc", "asc", "wb", "hb", "cw", "ch", "hw", "hh", "fdet", "fw", "fh", "fp",
+-                                                 "f0", "f1", "g", "ds", "dp", "emb", "sec_f0", "sec_f1", "sec_g", "sec_cov",
+-                                                 "sec_emb"]}
++                    cache[(str(n), int(st))] = {k: a[i] for k, a in saved.items()}
+             else:
+                 print("features: models or settings changed since the cache was made; reading the crops again")
+         except Exception:
