@@ -12,7 +12,7 @@ For each crop you see the crop itself (what the program judges) and, on the righ
 outlined in yellow (to judge hard ones: armor, busts, people in the background).
 
   W   a woman (or a female character): blur her
-  M   any other person (a man, a boy, a child, ...): do NOT blur
+  M   any other person (a man, a boy,...): do NOT blur
   N   not a person at all (text, car, logo, UI, scenery, a part of a body, an animal ...): do NOT blur
   U   unsure / can't tell: skipped by the tuner (use it rather than guessing)
   Z or Backspace   undo the last label        A / left arrow   back        D / right arrow / Space   forward without labeling
