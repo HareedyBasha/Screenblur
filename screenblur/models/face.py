@@ -4,6 +4,7 @@ import numpy as np
 import onnxruntime as ort
 
 from screenblur import settings as cfg
+from screenblur import stats
 from screenblur.models.sessions import LockedSession, no_spin
 
 
@@ -70,7 +71,8 @@ class FaceStage:
         """[(x, y, w, h, p_female, det_score)] for every face the detector scores at least min_conf (tune.py
         stores them all and decides FACE_CONF and MIN_FACE_PX itself)."""
         self.rec.outputs.clear()
-        faces = self.app.get(bgr)
+        with stats.span("models", "  face models only (InsightFace)"):
+            faces = self.app.get(bgr)
         out = []
         for i, f in enumerate(faces):
             fw, fh = f.bbox[2] - f.bbox[0], f.bbox[3] - f.bbox[1]

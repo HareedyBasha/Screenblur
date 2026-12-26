@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QWidget
 from PySide6.QtWidgets import QApplication
 
 from screenblur import settings as cfg
+from screenblur import stats
 from screenblur.clock import time
 from screenblur.live.windows import dwmapi, user32
 
@@ -45,8 +46,6 @@ class Overlay(QWidget):
         super().__init__()
         self.patches, self.ts, self.dbg = [], 0.0, []
         self.vel, self.off, self.fresh = (0.0, 0.0), (0, 0), False
-        self.paint_ms = self.age_ms = self.age_max = 0.0
-        self.paint_n = 0
         # WindowDoesNotAcceptFocus: never becomes the active window, so Windows never draws an
         # active-window border on it. NoDropShadowWindowHint: no shadow around the edges.
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
@@ -176,13 +175,5 @@ class Overlay(QWidget):
         if cfg.TIMING and self.ts and self.fresh:
             self.fresh = False
             now = time.perf_counter()
-            age = (now - self.ts) * 1000
-            self.paint_ms += (now - t0) * 1000
-            self.age_ms += age
-            self.age_max = max(self.age_max, age)
-            self.paint_n += 1
-            if self.paint_n == 60:
-                print(f"overlay: paint {self.paint_ms / 60:.1f} ms avg, frame-to-paint "
-                      f"{self.age_ms / 60:.0f} ms avg / {self.age_max:.0f} ms max")
-                self.paint_ms = self.age_ms = self.age_max = 0.0
-                self.paint_n = 0
+            stats.add("screen", "overlay paint", (now - t0) * 1000)
+            stats.add("screen", "frame received -> blur painted", (now - self.ts) * 1000)

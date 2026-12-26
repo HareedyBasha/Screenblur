@@ -32,6 +32,8 @@ PERSON_GATE_MIN = 1.0         # CLIP also asks 'is this a person at all?' (needs
                               # tune.py chooses it from your labeled crops
 PERSON_GATE_LO = 0.30         # p(person) at or below this counts as 'surely not a person'
 PERSON_GATE_HI = 0.70         # at or above this counts as a person; in between the shrinking ramps
+PART_VETO = 0.80              # a box with no face that CLIP rates above this as only a hand / arm / foot is never
+                              # blurred (needs build-clip). Lower rejects more; 0 = off. Tuned by tune.
 PERSON_VETO = 0.0             # 'not a person' check learned from your W/M/N labels (user\person.npz, made by tune):
                               # a box it rates below this is never blurred (UI, text, cars, scenery). A flag beats
                               # it. 0 = off; tune chooses it
@@ -181,6 +183,7 @@ MOTION_REPAINT_MS = 8         # how often the overlay re-positions the blur betw
 SCENE_CUT_THRESHOLD = 45      # mean pixel change (0-255) on a tiny thumbnail that resets tracks
 
 TIMING = True                 # print loop/scan/overlay timings and scene cuts
+TIMING_EVERY_S = 5.0          # seconds between the timing tables
 DEBUG_RAW = True              # print the first few raw model outputs (checks the output scales)
 
 # hotkeys: polled, so they work while a game has focus. A chord is keys joined by "+":

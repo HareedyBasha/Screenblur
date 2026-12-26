@@ -52,6 +52,7 @@ import numpy as np
 
 
 from screenblur import paths
+from screenblur import stats
 from screenblur.core import classifier, combine
 from screenblur.core.combine import logit, sig
 from screenblur import settings as cfg
@@ -95,6 +96,7 @@ SPACE = [
     ("BLUR_UNKNOWN", 0, 1, "bool", False),
     ("PERSON_VETO", 0.0, 0.6, "float", False),          # never above 0.6: that would drop likely people
     ("SECOND_FACE_SHARE", 0.2, 1.0, "float", False),
+    ("PART_VETO", 0.30, 1.0, "float", False),            # 1.0 = rejects nothing
 ]
 SECTION_PARAMS = [n for n in [x[0] for x in SPACE] if n.startswith("BODY_W_")]
 NAMES = [s[0] for s in SPACE]
@@ -108,13 +110,15 @@ BUDGETS = {   # lhs samples, cma runs, evals per run, cv: lhs, runs, evals
 # ============================================================== the data
 class Data:
     FIELDS = ["lab", "grp", "ysc", "asc", "wb", "hb", "cw", "ch", "hw", "hh", "fdet", "fw", "fh", "fp",
-              "f0", "f1", "g", "ds", "dp", "sec_f0", "sec_f1", "sec_g", "sec_cov", "sec_emb", "corr", "person"]
+              "f0", "f1", "g", "ds", "dp", "sec_f0", "sec_f1", "sec_g", "sec_cov", "sec_emb", "corr", "person", "part"]
 
     def __init__(self, **kw):
         for k, v in kw.items():
             setattr(self, k, v)
         self.n = len(self.lab)
         nsec = len(sections_mod.SECTION_KEYS)
+        if not hasattr(self, "part"):
+            self.part = np.zeros(self.n)
         for k in ("sec_f0", "sec_f1", "sec_g", "sec_cov"):          # no section data: all zero (sections unused)
             if not hasattr(self, k):
                 setattr(self, k, np.zeros((self.n, nsec)))
@@ -176,10 +180,13 @@ def extract_features(folder, entries, face, body, cache_name="features.npz"):
         stamp = os.stat(path).st_mtime_ns
         row = cache.get((e["name"], stamp))
         if row is None:
+            t_start = time.perf_counter()
             img = imread_u(path)
             h, w = img.shape[:2]
             bx, by, bw, bh = e["box_in_crop"]
             head = np.ascontiguousarray(img[by:by + max(1, int(bh * cfg.HEAD_FRACTION)), bx:bx + bw])
+            t_face = time.perf_counter()
+            stats.add("crop", "read picture", (t_face - t_start) * 1000)
             faces = face.faces_all(head, 0.2) if head.shape[0] >= 8 and head.shape[1] >= 8 else []
             geom = sections_mod.pick_geom_face(faces)                       # where the body sections are (from the loosest face)
             faces = sorted(faces, key=lambda f: -f[2] * f[3])[:KFACES]
@@ -188,7 +195,11 @@ def extract_features(folder, entries, face, body, cache_name="features.npz"):
             for j, f in enumerate(faces):
                 fa[:, j] = [f[5], f[2], f[3], f[4], 0.0]
             rgb = np.ascontiguousarray(img[:, :, ::-1])
+            t_clip = time.perf_counter()
+            stats.add("crop", "face model", (t_clip - t_face) * 1000)
             emb = body.embed(rgb, views=1)
+            t_sec = time.perf_counter()
+            stats.add("crop", "CLIP, whole crop", (t_sec - t_clip) * 1000)
             nsec = len(sections_mod.SECTION_KEYS)
             sf0, sf1, sg, scov = np.zeros(nsec), np.zeros(nsec), np.zeros(nsec), np.zeros(nsec)
             semb = np.zeros((nsec, len(emb)), np.float32)
@@ -200,6 +211,7 @@ def extract_features(folder, entries, face, body, cache_name="features.npz"):
                         semb[k], scov[k] = se, cov
                         sf0[k], sf1[k] = float(body.cls[0] @ se), float(body.cls[1] @ se)
                         sg[k] = float(body.gear @ se) if body.gear is not None else 0.0
+            stats.add("crop", "CLIP, body sections", (time.perf_counter() - t_sec) * 1000)
             gear = float(body.gear @ emb) if body.gear is not None else 0.0
             ds = float(body.style[1] @ emb - body.style[0] @ emb) if body.style is not None else 0.0
             dp = float(body.pres[0] @ emb - body.pres[1] @ emb) if body.has_presence else 0.0
@@ -207,11 +219,15 @@ def extract_features(folder, entries, face, body, cache_name="features.npz"):
                    "hw": head.shape[1], "hh": head.shape[0], "fdet": fa[0], "fw": fa[1], "fh": fa[2], "fp": fa[3],
                    "f0": float(body.cls[0] @ emb), "f1": float(body.cls[1] @ emb), "g": gear, "ds": ds, "dp": dp,
                    "emb": emb, "sec_f0": sf0, "sec_f1": sf1, "sec_g": sg, "sec_cov": scov, "sec_emb": semb}
+            stats.add("crop_total", "one crop, all of the above and the prompts", (time.perf_counter() - t_start) * 1000)
             new += 1
         rows.append(row)
         stamps.append(stamp)
         if new and (k + 1) % 25 == 0:
             print(f"  features {k + 1}/{len(entries)}  ({time.time() - t0:.0f} s)", flush=True)
+    if new and cfg.TIMING:
+        print(stats.table("crop", f"PER CROP, {new} newly read"))
+        print(stats.table("crop_total", "PER CROP, TOTAL"))
     if new or not os.path.exists(cache_path):
         out = {"names": np.array([e["name"] for e in entries]), "stamps": np.array(stamps, np.int64),
                "sig": np.array(sig_now)}
@@ -274,6 +290,7 @@ def build_data(folder, only_labels=("W", "M", "N"), entries=None, cache_name="fe
     if not given and (c["W"] < 5 or c["M"] + c["N"] < 5):
         sys.exit("need at least a handful of W and of M/N labels (a few dozen each is a start)")
     print("loading models ...")
+    t_load = time.perf_counter()
     face = face_mod.FaceStage("cpu", 3)
     cfg.CLIP_VIEWS = 1
     body = clip_mod.make_body_stage()
@@ -281,7 +298,9 @@ def build_data(folder, only_labels=("W", "M", "N"), entries=None, cache_name="fe
         sys.exit("tune needs the CLIP body stage (python -m screenblur build-clip)")
     if abs(meta.get("head_fraction", cfg.HEAD_FRACTION) - cfg.HEAD_FRACTION) > 1e-9:
         print("warning: HEAD_FRACTION differs from when the crops were collected; it is not tuned")
-    rows = extract_features(folder, entries, face, body, cache_name)
+    stats.add("tune", "load models", (time.perf_counter() - t_load) * 1000)
+    with stats.span("tune", "read the crops (cached ones are free)"):
+        rows = extract_features(folder, entries, face, body, cache_name)
     groups = sorted({e["source"] for e in entries})
     f = lambda key: np.array([r[key] for r in rows], np.float64)
     d = Data(names=np.array([e["name"] for e in entries]), lab=np.array([LAB.get(labels.get(e["name"]), 0) for e in entries]),
@@ -294,6 +313,8 @@ def build_data(folder, only_labels=("W", "M", "N"), entries=None, cache_name="fe
     d.corr = classifier_corrections(d, body, honest=True)
     d.person = person_probabilities(d, body, honest=True)
     d.has_person = body.person_head is not None
+    if body.part is not None:
+        d.part = body.part_p(d.emb)
     return d, body
 
 
@@ -386,6 +407,8 @@ def active_params(data, fixed_names, only):
                 "SECOND_FACE_SHARE"}
     if not data.has_person:
         off.add("PERSON_VETO")
+    if not (data.part > 0).any() or cfg.PART_VETO <= 0:     # no prompts, or switched off by hand: leave it
+        off.add("PART_VETO")
     act = [n for n in NAMES if n not in off]
     if only:
         act = [n for n in act if n in only]
@@ -505,6 +528,9 @@ class Evaluator:
         veto = crop_ok & (d.person < P["PERSON_VETO"])         # the learned person check, as in fusion.vetoed
         if learned is not None:
             veto = veto & (learned <= 0)
+        if P["PART_VETO"] > 0:                                 # only a hand / arm / foot, as in fusion.only_part
+            piece = crop_ok & ~has_face & (d.part > P["PART_VETO"])
+            veto = veto | (piece if learned is None else piece & (learned <= 0))
         z = np.where(veto, logit(combine.VETO_P), z)
         has_parts = has_parts | veto
         zz = combine.margin(sig(z), P["BLUR_THRESHOLD"])
@@ -711,8 +737,10 @@ def optimize(ev, space, budget, rng, log=print, tag=""):
 
     t0 = time.time()
     base_obj = obj(u0)
-    X = lhs(n_lhs, len(act), rng)
-    scores = np.array([f(x) for x in X])
+    part = "" if tag else "inner "           # inner: cross-validation and classifier searches
+    with stats.span("tune", part + "search: random samples"):
+        X = lhs(n_lhs, len(act), rng)
+        scores = np.array([f(x) for x in X])
     top = np.argsort(scores)[:max(1, runs - 1)]
     starts = [space.x0()] + [X[i] for i in top]
     log(f"{tag}  start {base_obj:+.4f} | best of {n_lhs} samples {-scores.min():+.4f}")
@@ -721,13 +749,15 @@ def optimize(ev, space, budget, rng, log=print, tag=""):
         best_x, best_f = X[scores.argmin()].copy(), float(scores.min())
     for r, s in enumerate(starts[:runs]):
         sigma = 0.25 if r == 0 else 0.15
-        x, fv, _ = cmaes(f, s, sigma, evals, rng, popsize=14 + 2 * r)
+        with stats.span("tune", part + "search: one CMA-ES run"):
+            x, fv, _ = cmaes(f, s, sigma, evals, rng, popsize=14 + 2 * r)
         log(f"{tag}  CMA-ES run {r + 1}/{min(runs, len(starts))}: {-fv:+.4f}")
         if fv < best_f:
             best_x, best_f = x.copy(), fv
     u = space.full(best_x)
-    u, v = plateau_polish(obj, u, act, rng)
-    u, v = plateau_polish(obj, u, act, rng, passes=2, grid=33, span=0.06)      # fine scan: weights like 1.05 vs 1.10
+    with stats.span("tune", part + "search: plateau polish"):
+        u, v = plateau_polish(obj, u, act, rng)
+        u, v = plateau_polish(obj, u, act, rng, passes=2, grid=33, span=0.06)  # fine scan: weights like 1.05 vs 1.10
     log(f"{tag}  after plateau polish {v:+.4f}   ({time.time() - t0:.0f} s)")
     return u, v, obj
 
@@ -1110,7 +1140,8 @@ def run_tune(args, data=None, body=None):
         data.person, data.has_person = np.ones(data.n), False
     elif not (getattr(args, "evidence", False) or args.verify):
         from screenblur.tuning import classify
-        person = classify.person_stage(data, body, args, extra)
+        with stats.span("tune", "train the person check"):
+            person = classify.person_stage(data, body, args, extra)
         if person:
             data.person, data.has_person = person[1], True
     act_names, off = active_params(data, freeze, only)
@@ -1146,15 +1177,17 @@ def run_tune(args, data=None, body=None):
     trained = None
     if args.classifier != "off":
         from screenblur.tuning import classify
-        trained = classify.stage(data, body, act_names, fixed, budget, args, tols, without_n=bool(person and person[2]),
-                                 extra=extra)
+        with stats.span("tune", "classifier stage (includes its searches)"):
+            trained = classify.stage(data, body, act_names, fixed, budget, args, tols,
+                                     without_n=bool(person and person[2]), extra=extra)
         if trained:
             data.corr = trained[2] if trained[0] else np.zeros(data.n)
 
     # ---- stage 1: the settings
     print("\nstage 1: searching the settings ...")
     u, v, obj = optimize(ev, space, budget, rng, tag="[all data]")
-    u, v = prune(obj, u, space.u0, space.active, args.prune_tol, tols)
+    with stats.span("tune", "prune unneeded changes"):
+        u, v = prune(obj, u, space.u0, space.active, args.prune_tol, tols)
     P = space.values(u)
     R1 = ev.run(P)
     s1 = ev.summary(R1)
@@ -1165,7 +1198,8 @@ def run_tune(args, data=None, body=None):
     if args.flags != "off" and data.n <= 6000:
         print("\nstage 2: choosing crops to flag (each is judged by what it does to the OTHER crops) ...")
         S = (data.emb @ data.emb.T).astype(np.float64)
-        fl = flag_stage(ev, P, S, args)
+        with stats.span("tune", "flag stage"):
+            fl = flag_stage(ev, P, S, args)
         print(f"  best: FEEDBACK_SIM {fl['sim']:.2f} with {len(fl['idx'])} flags "
               f"({int((fl['signs'] > 0).sum())} blur, {int((fl['signs'] < 0).sum())} don't blur)")
 
@@ -1234,6 +1268,8 @@ def run_tune(args, data=None, body=None):
     # ---- report
     print("\n" + "=" * 76)
     print(f"RESULT ({args.budget} search, {time.time() - t_start:.0f} s)")
+    if cfg.TIMING:
+        print(stats.table("tune", "WHERE THE TIME WENT"))
     print("=" * 76)
     print("MATCH RATE = how well the decisions agree with your labels (100% = every label matched; 50% = no better than")
     print(f"blurring nothing). Women count as much as all the others together (x{fpw:g}); M and N count by rate, not by size.\n")
@@ -1449,6 +1485,8 @@ def verify(data, body, space, rng, n_cfg=12, n_crops=150):
                         t.add_style_reading(sp)
                     if body.has_presence:
                         t.add_pres_reading(body.presence(emb))
+                    if body.part is not None:
+                        t.add_part_reading(float(body.part_p(emb)))
                     if body.person_head is not None and cfg.PERSON_VETO > 0:
                         t.add_person_reading(body.person_p(emb))
                     if data.hw[i] >= cfg.MIN_FACE_PX and data.hh[i] >= cfg.MIN_FACE_PX:
@@ -1526,6 +1564,8 @@ def verify_flags(data, body, space, rng, n_flags=20, n_crops=60):
                         t.add_style_reading(sp)
                     if body.has_presence:
                         t.add_pres_reading(body.presence(data.emb[i]))
+                    if body.part is not None:
+                        t.add_part_reading(float(body.part_p(data.emb[i])))
                     if body.person_head is not None and cfg.PERSON_VETO > 0:
                         t.add_person_reading(body.person_p(data.emb[i]))
                 if data.ch[i] >= cfg.BODY_MIN_PX and data.cw[i] >= cfg.BODY_MIN_PX // 2 \

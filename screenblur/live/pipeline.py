@@ -8,9 +8,10 @@ import cv2
 import numpy as np
 
 from screenblur import settings as cfg
+from screenblur import stats
 from screenblur.clock import time
 from screenblur.core.checks import body_crop, check_body, check_ext_body, check_person
-from screenblur.core.fusion import (body_factor, fused_p, gate_factor, person_p, scan_blur_box, should_blur,
+from screenblur.core.fusion import (body_factor, fused_p, gate_factor, only_part, person_p, scan_blur_box, should_blur,
                                     style_amount, vetoed)
 from screenblur.core.geometry import body_box_from_face, expand_box, iou, merge_boxes
 from screenblur.core.regions import dedupe, inside_any, jobs_bbox, plan_jobs
@@ -21,7 +22,7 @@ from screenblur.live.keys import beep, cursor_pos
 from screenblur.live.patches import make_patch
 from screenblur.live.recorder import Recorder
 from screenblur.live.windows import TargetList, list_windows
-from screenblur.models.person import DET_MS, detect
+from screenblur.models.person import detect
 
 
 # ---- pipeline threads ---------------------------------------------------------
@@ -62,14 +63,14 @@ class Pipeline:
         import dxcam                      # only the live program needs screen capture
         self.cam = dxcam.create(output_color="RGB", backend="winrt")
         self.cam.start(target_fps=30)
-        threading.Thread(target=self.watcher_loop, daemon=True).start()
-        threading.Thread(target=self.detector_loop, daemon=True).start()
+        threading.Thread(target=self.watcher_loop, daemon=True, name="watcher").start()
+        threading.Thread(target=self.detector_loop, daemon=True, name="detector").start()
         for stage in face_stages:
-            threading.Thread(target=self.worker_loop, args=(stage,), daemon=True).start()
+            threading.Thread(target=self.worker_loop, args=(stage,), daemon=True, name="worker").start()
         if scan_stage is not None:
-            threading.Thread(target=self.scan_loop, args=(scan_stage,), daemon=True).start()
+            threading.Thread(target=self.scan_loop, args=(scan_stage,), daemon=True, name="scan").start()
         if anime is not None:
-            threading.Thread(target=self.anime_loop, daemon=True).start()
+            threading.Thread(target=self.anime_loop, daemon=True, name="anime").start()
         Hotkeys(self).start()
 
     # -- hotkey actions (run on short-lived threads, never on the latency path) --
@@ -178,7 +179,8 @@ class Pipeline:
             self.prev_thumb = self.prev_bbox = None
             return False
         x0, y0, x1, y1 = bbox = jobs_bbox(jobs)
-        thumb = cv2.resize(frame[y0:y1, x0:x1], (32, 18),
+        # every 8th pixel each way is plenty to tell a cut, and far cheaper than averaging the whole screen
+        thumb = cv2.resize(frame[y0:y1:8, x0:x1:8], (32, 18),
                            interpolation=cv2.INTER_AREA).astype(np.int16)
         prev, prev_bbox = self.prev_thumb, self.prev_bbox
         self.prev_thumb, self.prev_bbox = thumb, bbox
@@ -241,12 +243,13 @@ class Pipeline:
             time.sleep(cfg.WINDOW_POLL_S)
 
     def process_frame(self, frame, t0):
-        """Everything the detector loop does for one captured frame (also used by replay.py). Returns the
-        stage timestamps t1..t6 (for TIMING)."""
+        """Everything the detector loop does for one captured frame (also used by replay.py)."""
+        start = time.perf_counter()
         self.latest_frame = frame
         fh, fw = frame.shape[:2]
         jobs = plan_jobs(self.windows, fw, fh)
-        cut = self.is_scene_cut(frame, jobs)
+        with stats.span("frame", "scene-cut check"):
+            cut = self.is_scene_cut(frame, jobs)
         t1 = time.perf_counter()
         shift = self.estimate_shift(frame, jobs)
         dt = (t0 - self.prev_t0) if self.prev_t0 else 0.0
@@ -259,8 +262,9 @@ class Pipeline:
         else:                                        # no clean scroll: fade out quickly
             vx, vy = self.vel[0] * 0.4, self.vel[1] * 0.4
             self.vel = (vx if abs(vx) > 20 else 0.0, vy if abs(vy) > 20 else 0.0)
-        t2 = time.perf_counter()
+        stats.add("frame", "scroll (motion) estimate", (time.perf_counter() - t1) * 1000)
         boxes, weak = self.detect_jobs(frame, jobs)
+        t2 = time.perf_counter()
         extra = set()
         if self.anime is not None:
             if cut:
@@ -273,8 +277,10 @@ class Pipeline:
                 weak |= aweak & extra
                 if any(not any(iou(a, p) > 0.0 for p in boxes[:n_yolo]) for a in extra):
                     self.anime_useful_t = time.monotonic()   # it found someone YOLO had nothing near
+        stats.add("frame", "merge anime boxes", (time.perf_counter() - t2) * 1000)
         if cfg.RECOVER:
-            self.recover(frame, boxes, weak, shift)
+            with stats.span("frame", "second look at lost people"):
+                self.recover(frame, boxes, weak, shift)
         t3 = time.perf_counter()
         with self.lock:
             if cut:                              # new scene: old identities are void
@@ -292,19 +298,21 @@ class Pipeline:
             to_blur = [t.box for t in self.tracks if should_blur(t)]
             to_blur += [scan_blur_box(t) for t in self.face_tracks if should_blur(t)]
         t4 = time.perf_counter()
+        stats.add("frame", "tracking + blur decision", (t4 - t3) * 1000)
         self.last_blur = to_blur
         patches = [] if self.reveal else [p for p in (make_patch(frame, b) for b in to_blur) if p]
         t5 = time.perf_counter()
+        stats.add("frame", "make blur patches", (t5 - t4) * 1000)
         dbg = self.debug_items(boxes, weak, extra) if self.debug_view else []
         if patches or dbg or self.had_patches or self.had_dbg:     # nothing to clear and nothing to draw: skip
             self.emit((t0, patches, self.vel if cfg.MOTION_PREDICT else (0.0, 0.0), dbg))
         self.had_patches, self.had_dbg = bool(patches), bool(dbg)
-        return t1, t2, t3, t4, t5, time.perf_counter()
+        stats.add("frame", "debug view + send to overlay", (time.perf_counter() - t5) * 1000)
+        stats.add("total", "frame received -> sent to overlay", (time.perf_counter() - start) * 1000)
 
     # -- detector thread (latency path) --
     def detector_loop(self):
-        total, count = 0.0, 0
-        acc = [0.0] * 7                                  # per-stage sums for TIMING
+        count, last_report = 0, time.perf_counter()
         while True:
             try:
                 if self.paused:
@@ -327,30 +335,31 @@ class Pipeline:
                 if frame is None:
                     continue
                 t0 = time.perf_counter()
-                t1, t2, t3, t4, t5, t6 = self.process_frame(frame, t0)
+                stats.add("wait", "waiting for a new frame (idle)", (t0 - tw) * 1000)
+                self.process_frame(frame, t0)
                 rec = self.recorder
                 if rec is not None and not rec.add(frame):       # RECORD_MAX_S reached
                     self.toggle_record()
-                if cfg.TIMING:
-                    total += (t6 - t0) * 1000
-                    for i, v in enumerate((t0 - tw, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5)):
-                        acc[i] += v * 1000
-                    count += 1
-                    if count == 60:
-                        print(f"detector loop: {total / 60:.1f} ms avg, "
-                              f"{len(self.tracks)} people, {len(self.face_tracks)} scan faces")
-                        n = 60.0
-                        print(f"  stages (ms avg): scene-cut {acc[1] / n:.1f} | motion {acc[2] / n:.1f} | "
-                              f"detect {acc[3] / n:.1f} (resize {DET_MS[0] / n:.1f} + model {DET_MS[1] / n:.1f}) | "
-                              f"tracks {acc[4] / n:.1f} | patches {acc[5] / n:.1f} | emit {acc[6] / n:.1f} "
-                              f"|| waiting for a new frame {acc[0] / n:.1f}")
-                        total, count, acc = 0.0, 0, [0.0] * 7
-                        DET_MS[0] = DET_MS[1] = 0.0
+                count += 1
+                if cfg.TIMING and t0 - last_report >= cfg.TIMING_EVERY_S:
+                    self.report(count, t0 - last_report)
+                    count, last_report = 0, t0
             except Exception:
                 traceback.print_exc()
                 time.sleep(0.1)
 
-    # -- anime detector thread: its boxes are merged into the detector loop's boxes --
+    def report(self, frames, seconds):
+        """The timing tables of the last few seconds."""
+        parts = [f"\n==== timing, last {seconds:.0f} s: {frames} frames, {len(self.tracks)} people, "
+                 f"{len(self.face_tracks)} scan faces ====",
+                 stats.table("frame", "FRAME PATH (in order, every frame)", frames),
+                 stats.table("total", "WHOLE FRAME"),
+                 stats.table("wait", "IDLE (not part of the delay's work)"),
+                 stats.table("new", "NEW PERSON, before the first blur (ms since first detected)"),
+                 stats.table("models", "MODELS (per run; face / body / scan / anime run beside the frame path)"),
+                 stats.table("screen", "ON SCREEN (ms from frame received)")]
+        print("\n".join(p for p in parts if p))
+
     def debug_items(self, boxes, weak, extra):
         """What the debug view draws: [(x, y, w, h, (r, g, b), text, style)], style solid / dash / thin / hud."""
         def m(vals):
@@ -378,6 +387,8 @@ class Pipeline:
             for k, (rd, _c) in sorted(t.sec.items()):
                 if rd:
                     tags.append(f"{SECTION_KEYS[k].lower()} {sum(rd) / len(rd):.2f}")
+            if only_part(t):
+                tags.append("BODY PART")
             if vetoed(t):
                 tags.append(f"NOT A PERSON ({person_p(t):.2f})")
             if gate_factor(t) < 0.99:
@@ -417,7 +428,7 @@ class Pipeline:
             if rx1 - rx0 < 48 or ry1 - ry0 < 48:
                 continue
             best = None
-            for (bx, by, bw, bh), _ in detect(self.person_sess, frame[ry0:ry1, rx0:rx1]):
+            for (bx, by, bw, bh), _ in detect(self.person_sess, frame[ry0:ry1, rx0:rx1], timed=False):
                 box = (bx + rx0, by + ry0, bw, bh)
                 o = iou(box, (x, y, w, h))
                 if o >= 0.3 and (best is None or o > best[0]):
@@ -472,7 +483,7 @@ class Pipeline:
         return time.monotonic() - now
 
     def anime_loop(self):
-        last_frame, total, count = None, 0.0, 0
+        last_frame = None
         while True:
             try:
                 if self.paused:
@@ -487,12 +498,7 @@ class Pipeline:
                 if took is None:
                     time.sleep(0.02)
                     continue
-                if cfg.TIMING:
-                    total += took * 1000
-                    count += 1
-                    if count == 20:
-                        print(f"anime detector: {total / 20:.1f} ms avg")
-                        total, count = 0.0, 0
+                stats.add("models", "anime detector (whole)", took * 1000)
             except Exception:
                 traceback.print_exc()
                 time.sleep(0.1)
@@ -544,6 +550,10 @@ class Pipeline:
                 if t is None:
                     time.sleep(0.005)
                     continue
+                if not t.first_claimed and t.face_box is None:
+                    t.first_claimed = True
+                    stats.add("new", "waited for a free worker", (time.monotonic() - t.born) * 1000)
+                started = time.perf_counter()
                 try:
                     if kind == "face":
                         check_person(stage, frame, t)
@@ -552,6 +562,8 @@ class Pipeline:
                     else:
                         check_body(self.body, frame, t)
                 finally:
+                    label = {"face": "face check", "body": "body check", "ext": "scan-face body check"}[kind]
+                    stats.add("models", label + " (whole)", (time.perf_counter() - started) * 1000)
                     if kind == "face":
                         t.last_check = time.monotonic()
                     else:
@@ -615,7 +627,7 @@ class Pipeline:
         return time.monotonic() - now
 
     def scan_loop(self, stage):
-        last_frame, total, count = None, 0.0, 0
+        last_frame = None
         while True:
             try:
                 if self.paused:
@@ -630,12 +642,7 @@ class Pipeline:
                 if took is None:
                     time.sleep(0.05)
                     continue
-                if cfg.TIMING:
-                    total += took * 1000
-                    count += 1
-                    if count == 20:
-                        print(f"face scan: {total / 20:.1f} ms avg")
-                        total, count = 0.0, 0
+                stats.add("models", "face scan (whole)", took * 1000)
             except Exception:
                 traceback.print_exc()
                 time.sleep(0.1)

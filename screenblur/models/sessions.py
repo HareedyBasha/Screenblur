@@ -1,9 +1,11 @@
 """ONNX Runtime session helpers shared by every model."""
 import threading
+from time import perf_counter
 
 import onnxruntime as ort
 
 from screenblur import settings as cfg
+from screenblur import stats
 
 
 # ---- stage 1: person detector -------------------------------------------------
@@ -21,7 +23,9 @@ class LockedSession:
         self._sess = sess
 
     def run(self, *args, **kwargs):
+        t = perf_counter()
         with DML_LOCK:
+            stats.add("models", f"GPU lock wait ({threading.current_thread().name} thread)", (perf_counter() - t) * 1000)
             return self._sess.run(*args, **kwargs)
 
     def __getattr__(self, name):

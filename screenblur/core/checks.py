@@ -65,6 +65,12 @@ def check_body(body, frame, track):
             track.add_pres_reading(body.presence(emb))     # 'is this a person at all', also free
         if getattr(body, "person_head", None) is not None and cfg.PERSON_VETO > 0:
             track.add_person_reading(body.person_p(emb))   # the same question, learned from your labels
+        if getattr(body, "part", None) is not None and cfg.PART_VETO > 0:
+            pp = float(body.part_p(emb))
+            track.add_part_reading(pp)
+            if body.part_debug:
+                print(f"clip body part: p(only a part) = {pp:.3f}, box {crop.shape[1]}x{crop.shape[0]}")
+                body.part_debug -= 1
         if want_sec:                                       # one more CLIP pass per section in use
             fh_, fw_ = frame.shape[:2]
             x, y, w, h = track.box

@@ -11,6 +11,7 @@ import onnxruntime as ort
 from screenblur import paths
 from screenblur.core import classifier, combine
 from screenblur import settings as cfg
+from screenblur import stats
 from screenblur.clock import time
 from screenblur.models.sessions import make_session, no_spin
 
@@ -60,6 +61,13 @@ class ClipStage:
         elif cfg.GEAR_CLASS:
             print("note: no gear prompts in clip_prompts.npz (run python -m screenblur build-clip) - "
                   "covered/armored people are judged like everyone else")
+        self.part = None                          # optional "only a hand / arm / foot" vs "a person" prompts
+        if "part" in d.files and "whole" in d.files:
+            pw = np.stack([d["part"].mean(axis=0), d["whole"].mean(axis=0)]).astype(np.float32)
+            self.part = pw / np.linalg.norm(pw, axis=1, keepdims=True)     # [body part, person]
+        elif cfg.PART_VETO > 0:
+            print("note: no body-part prompts in clip_prompts.npz (run python -m screenblur build-clip) - "
+                  "hands can still be taken for people")
         self.style = None                         # optional "real photo vs drawn" prompts
         if "photo" in d.files and "stylized" in d.files:
             st = np.stack([d["photo"].mean(axis=0), d["stylized"].mean(axis=0)]).astype(np.float32)
@@ -67,6 +75,7 @@ class ClipStage:
         elif cfg.STYLE_ROUTER:
             print("note: no style prompts in clip_prompts.npz (run python -m screenblur build-clip) - "
                   "drawn and real people are judged the same way")
+        self.part_debug = 12 if cfg.DEBUG_RAW else 0
         self.style_debug = 6 if cfg.DEBUG_RAW else 0
         self.presence_debug = 6 if cfg.DEBUG_RAW else 0
         self.debug_left = 4 if cfg.DEBUG_RAW else 0
@@ -78,6 +87,7 @@ class ClipStage:
 
     def embed_view(self, crop_rgb):
         """One CLIP embedding of one picture (unit length)."""
+        t_a = time.perf_counter()
         h, w = crop_rgb.shape[:2]
         s = self.size / max(h, w)                                      # fit inside, no cropping
         interp = cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC
@@ -89,7 +99,10 @@ class ClipStage:
         canvas[y0:y0 + img.shape[0], x0:x0 + img.shape[1]] = img
         x = (canvas.astype(np.float32) / 255.0 - self.mean) / self.std
         blob = np.ascontiguousarray(x.transpose(2, 0, 1)[None])
+        t_b = time.perf_counter()
         emb = np.asarray(self.sess.run(None, {self.name: blob})[0][0], dtype=np.float32)
+        stats.add("models", "  CLIP: resize", (t_b - t_a) * 1000)
+        stats.add("models", "  CLIP: model", (time.perf_counter() - t_b) * 1000)
         return emb / (np.linalg.norm(emb) + 1e-8)
 
     def embed(self, crop_rgb, views=None):
@@ -132,6 +145,11 @@ class ClipStage:
             print(f"clip style: p(drawn) = {p:.3f}")
             self.style_debug -= 1
         return p
+
+    def part_p(self, emb):
+        """p(this crop is only a hand, arm or foot). emb: one embedding, or N x D for the tuner."""
+        logits = 100.0 * (emb @ self.part.T)        # fixed scale: tune changes CLIP_SCALE, PART_VETO must not move
+        return combine.sig(logits[..., 0] - logits[..., 1])
 
     def person_p(self, emb):
         """p(this crop is a person at all), from the check tune learned on your labels."""

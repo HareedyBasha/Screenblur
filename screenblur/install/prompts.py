@@ -84,6 +84,26 @@ STYLIZED = [
     "a visual novel character sprite",
 ]
 
+# is the box only a piece of somebody? (the detector counts a lone hand as a person)
+PART = [
+    "a close-up of a hand",
+    "a close-up of fingers",
+    "a hand holding an object",
+    "first person view of hands holding a weapon in a video game",
+    "a close-up of an arm",
+    "a close-up of feet or shoes",
+]
+WHOLE = [
+    "a photo of a person",
+    "a person standing",
+    "the upper body of a person",
+    "a person's head and shoulders",
+    "a person seen from behind",
+    "a person sitting down",
+    "a video game character",
+    "an anime character",
+]
+
 OPENAI_MEAN = (0.48145466, 0.4578275, 0.40821073)
 OPENAI_STD = (0.26862954, 0.26130258, 0.27577711)
 
@@ -144,7 +164,8 @@ def main():
         raise SystemExit("the exported model differs from the original; nothing was changed")
 
     sets = {"female": with_templates(FEMALE), "male": with_templates(MALE), "body": BODY, "nobody": NOBODY,
-            "gear": GEAR, "photo": PHOTO, "stylized": STYLIZED}
+            "gear": GEAR, "photo": PHOTO, "stylized": STYLIZED,
+            "part": PART, "whole": WHOLE}
     data = {name: encode(prompts) for name, prompts in sets.items()}
     if os.path.exists(paths.CLIP_PROMPTS):
         shutil.copy2(paths.CLIP_PROMPTS, paths.CLIP_PROMPTS + ".bak")
