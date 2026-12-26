@@ -14,6 +14,7 @@ class Hotkeys(threading.Thread):
         self.actions = [(parse_chord(cfg.PAUSE_KEY), pipeline.toggle_pause),
                         (parse_chord(cfg.FLAG_UNBLUR_KEY), lambda: pipeline.flag_person(-1)),
                         (parse_chord(cfg.FLAG_BLUR_KEY), lambda: pipeline.flag_person(+1)),
+                        (parse_chord(cfg.FLAG_NOT_PERSON_KEY), lambda: pipeline.flag_person(-1, not_person=True)),
                         (parse_chord(cfg.UNDO_FLAG_KEY), pipeline.undo_flag),
                         (parse_chord(cfg.DEBUG_VIEW_KEY), pipeline.toggle_debug),
                         (parse_chord(cfg.RECORD_KEY), pipeline.toggle_record),
@@ -23,7 +24,7 @@ class Hotkeys(threading.Thread):
 
     def run(self):
         print(f"hotkeys: pause {cfg.PAUSE_KEY} | hold {cfg.REVEAL_KEY} to reveal | "
-              f"flag under cursor: unblur {cfg.FLAG_UNBLUR_KEY}, blur {cfg.FLAG_BLUR_KEY}, undo {cfg.UNDO_FLAG_KEY} | "
+              f"flag under cursor: unblur {cfg.FLAG_UNBLUR_KEY}, blur {cfg.FLAG_BLUR_KEY}, not a person {cfg.FLAG_NOT_PERSON_KEY}, undo {cfg.UNDO_FLAG_KEY} | "
               f"debug view {cfg.DEBUG_VIEW_KEY} | record {cfg.RECORD_KEY}, mark {cfg.MARK_KEY}")
         while True:
             try:

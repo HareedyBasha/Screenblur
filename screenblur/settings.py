@@ -32,6 +32,13 @@ PERSON_GATE_MIN = 1.0         # CLIP also asks 'is this a person at all?' (needs
                               # tune.py chooses it from your labeled crops
 PERSON_GATE_LO = 0.30         # p(person) at or below this counts as 'surely not a person'
 PERSON_GATE_HI = 0.70         # at or above this counts as a person; in between the shrinking ramps
+PERSON_VETO = 0.0             # 'not a person' check learned from your W/M/N labels (user\person.npz, made by tune):
+                              # a box it rates below this is never blurred (UI, text, cars, scenery). A flag beats
+                              # it. 0 = off; tune chooses it
+SECOND_FACE_SHARE = 0.5       # one box can hold two people: a face at least this share of the largest face's area
+                              # that reads clearly female counts instead of the largest. 1.0 = largest face only
+UNBLUR_EXTRA_Z = 0.4          # a blurred person needs this much more 'not female' evidence than usual to be
+                              # cleared (a turned back or a bad frame doesn't un-blur a woman). 0 = symmetric
 BODY_W_CHEST = 0.0            # Each body SECTION gets its own CLIP reading and its own weight (0 = not used, and costs nothing).
 BODY_W_STOMACH = 0.0          # Sections are placed from the face: below the chin, in face heights (BODY_SECTION_EDGES),
 BODY_W_WAIST = 0.0            # so a bust only has a chest and a full body has them all. A section counts for its weight
@@ -182,6 +189,7 @@ PAUSE_KEY = "ctrl+alt+b"      # press: pause / resume everything (overlay cleare
 REVEAL_KEY = "f9"             # hold: no blur while held (tracking keeps running, so it returns at once)
 FLAG_UNBLUR_KEY = "ctrl+alt+u"  # person under the cursor was blurred wrongly: stop, and learn it
 FLAG_BLUR_KEY = "ctrl+alt+j"    # person under the cursor should be blurred: start, and learn it
+FLAG_NOT_PERSON_KEY = "ctrl+alt+n"   # the box under the cursor isn't a person (UI, text, object)
 UNDO_FLAG_KEY = "ctrl+alt+y"    # undo the last flag made in this session
 DEBUG_VIEW_KEY = "ctrl+alt+d"  # toggle the on-screen debug view: boxes, evidence, held / weak / anime markers
 DEBUG_VIEW_LEGEND = True      # in the debug view, list what the colours and tags mean under the status panel

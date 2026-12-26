@@ -1,4 +1,5 @@
 """Body stage: CLIP (or the PaddleClas fallback), plus the flag memory."""
+import json
 import os
 import shutil
 import threading
@@ -38,6 +39,9 @@ class ClipStage:
         cls = np.stack([d["female"].mean(axis=0), d["male"].mean(axis=0)]).astype(np.float32)
         self.cls = cls / np.linalg.norm(cls, axis=1, keepdims=True)    # [female, male] embeddings
         self.classifier = classifier.load(paths.CLASSIFIER, self.cls[0] - self.cls[1])
+        self.person_head = classifier.load(paths.PERSON_HEAD, self.cls[0] - self.cls[1], "person check")
+        if cfg.PERSON_VETO > 0:
+            print("person check: " + ("on" if self.person_head else "set, but not trained (python -m screenblur tune)"))
         if cfg.CLIP_CLASSIFIER:
             print("CLIP classifier: " + ("on" if self.classifier else "set, but not trained (python -m screenblur tune)"))
         self.pad = (self.mean * 255).astype(np.uint8)
@@ -129,6 +133,10 @@ class ClipStage:
             self.style_debug -= 1
         return p
 
+    def person_p(self, emb):
+        """p(this crop is a person at all), from the check tune learned on your labels."""
+        return float(combine.sig(self.person_head.correction(emb)))
+
     def score(self, emb, whole=True):
         """p(female) of one embedding. whole=False for a section of a body: the classifier learned whole crops."""
         logits = cfg.CLIP_SCALE * (self.cls @ emb)                         # [female, male]
@@ -191,7 +199,7 @@ class ClipStage:
             except OSError:
                 pass
         items = []                              # (name, path, sign)
-        for sub, sign in (("blur", 1.0), ("unblur", -1.0)):
+        for sub, sign in (("blur", 1.0), ("unblur", -1.0), ("notperson", -1.0)):
             folder = os.path.join(cfg.FEEDBACK_DIR, sub)
             try:
                 files = sorted(os.listdir(folder))
@@ -255,15 +263,18 @@ class ClipStage:
         np.savez(tmp, embs=self.memory[0], signs=self.memory[1])
         os.replace(tmp, self.memory_path())
 
-    def add_example(self, emb, sign, crop_rgb):
+    def add_example(self, emb, sign, crop_rgb, kind=None, info=None):
         """Remember one flagged person (sign +1 = blur, -1 = don't) and keep a picture of it."""
-        folder = os.path.join(cfg.FEEDBACK_DIR, "blur" if sign > 0 else "unblur")
+        folder = os.path.join(cfg.FEEDBACK_DIR, kind or ("blur" if sign > 0 else "unblur"))
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.jpg")
         ok, buf = cv2.imencode(".jpg", np.ascontiguousarray(crop_rgb[:, :, ::-1]))
         if ok:
             with open(path, "wb") as f:
                 f.write(buf.tobytes())
+            if info:
+                with open(os.path.splitext(path)[0] + ".json", "w", encoding="utf-8") as f:
+                    json.dump(info, f)
         with self.mem_lock:
             e, sg = emb[None].astype(np.float32), np.array([sign], np.float32)
             if self.memory is not None and self.memory[0].shape[1] == e.shape[1]:
@@ -282,10 +293,11 @@ class ClipStage:
             e, sg = self.memory[0][:-1], self.memory[1][:-1]
             self.memory = (e, sg) if len(sg) else None
             self.save_memory()
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            for f in (path, os.path.splitext(path)[0] + ".json"):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
             return len(sg)
 
 

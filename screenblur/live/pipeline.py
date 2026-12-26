@@ -10,7 +10,8 @@ import numpy as np
 from screenblur import settings as cfg
 from screenblur.clock import time
 from screenblur.core.checks import body_crop, check_body, check_ext_body, check_person
-from screenblur.core.fusion import body_factor, fused_p, gate_factor, scan_blur_box, should_blur, style_amount
+from screenblur.core.fusion import (body_factor, fused_p, gate_factor, person_p, scan_blur_box, should_blur,
+                                    style_amount, vetoed)
 from screenblur.core.geometry import body_box_from_face, expand_box, iou, merge_boxes
 from screenblur.core.regions import dedupe, inside_any, jobs_bbox, plan_jobs
 from screenblur.core.sections import SECTION_KEYS
@@ -103,7 +104,7 @@ class Pipeline:
             print(f"marked at {rec.seconds():.1f} s, cursor ({x}, {y})")
             beep(1500, 40)
 
-    def flag_person(self, sign):
+    def flag_person(self, sign, not_person=False):
         """Flag the person nearest the cursor: sign +1 = should be blurred, -1 = should not."""
         body = self.body
         if self.paused:
@@ -140,9 +141,17 @@ class Pipeline:
         self.last_flag = t
         t.decision = None
         t1 = time.perf_counter()
-        n = body.add_example(emb, sign, crop)               # saves the picture and the memory (disk)
+        kind = "notperson" if not_person else "blur" if sign > 0 else "unblur"
+        info = None
+        if t.face_box is None:                              # where the person is in the picture, for tune
+            x, y, w, h = t.box
+            fh, fw = frame.shape[:2]
+            x0, y0 = max(0, x - int(w * 0.05)), max(0, y - int(h * 0.03))
+            bx, by = max(0, x), max(0, y)
+            info = {"box_in_crop": [int(bx - x0), int(by - y0), int(min(fw, x + w) - bx), int(min(fh, y + h) - by)]}
+        n = body.add_example(emb, sign, crop, kind, info)   # saves the picture and the memory (disk)
         t.learned = body.learned_bias(emb)
-        print(f"flagged: {'BLUR' if sign > 0 else 'DON'+chr(39)+'T blur'} ({n} examples remembered; "
+        print(f"flagged: {'NOT A PERSON' if not_person else 'BLUR' if sign > 0 else 'DON'+chr(39)+'T blur'} ({n} examples remembered; "
               f"embed {(t1 - t0) * 1000:.0f} ms, save {(time.perf_counter() - t1) * 1000:.0f} ms)")
         if sign > 0:
             beep(1200, 50, 1800, 50)                        # flagged BLUR: rising pair
@@ -369,6 +378,8 @@ class Pipeline:
             for k, (rd, _c) in sorted(t.sec.items()):
                 if rd:
                     tags.append(f"{SECTION_KEYS[k].lower()} {sum(rd) / len(rd):.2f}")
+            if vetoed(t):
+                tags.append(f"NOT A PERSON ({person_p(t):.2f})")
             if gate_factor(t) < 0.99:
                 tags.append(f"gate x{gate_factor(t):.2f}")
             if t.pin:

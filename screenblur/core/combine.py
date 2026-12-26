@@ -46,6 +46,16 @@ def gate_factor(presence, gate_min, lo, hi):
     return gate_min + (1.0 - gate_min) * ramp(presence, lo, hi)
 
 
+VETO_P = 0.001                  # what a box that isn't a person scores: far below any blur threshold
+
+
+def shrink_to_threshold(z, factor, threshold):
+    """Weaken evidence toward "can't tell". That point is the blur threshold, not p = 0.5: shrinking to 0.5 made
+    every gated-out box (text, UI) blur whenever BLUR_THRESHOLD was tuned below 0.5."""
+    t = logit(threshold)
+    return np.where(factor < 1.0, t + (z - t) * factor, z)
+
+
 def weighted_log_odds(evidence):
     """evidence: [(weight, p_female, use)]. Returns (weighted average in log-odds, whether there was any)."""
     num = den = 0.0

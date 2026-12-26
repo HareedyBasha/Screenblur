@@ -221,7 +221,7 @@ def model_for(size_text, allow_export):
     except ValueError:
         print(f"  warning: yolo size '{size_text}' is not HxW with multiples of 32; keeping the current detector")
         return None
-    path = yolo.export_path("yolov8n", (h, w))
+    path = yolo.export_path(paths.PERSON_NET, (h, w))
     if os.path.exists(path):
         return path
     if not allow_export:
@@ -251,12 +251,12 @@ def build_config(profile, base_path, allow_export, default):
     cfg.update(settings)
     size, text = resolve_yolo(profile, default)
     print(f"  detector: {text}")
-    if size and size != default:                 # the default is yolov8n.onnx itself
+    if size and size != default:                 # the default is the live model itself
         path = model_for(f"{size[0]}x{size[1]}", allow_export)
         if path and check_model(path, size):
             cfg["MODEL"] = path
         else:
-            print("  using the current detector (yolov8n.onnx) instead")
+            print("  using the current detector instead")
     cfg["_mode"] = profile.get("title", "")
     return cfg
 
@@ -305,7 +305,7 @@ def main():
     default, from_setup = default_size()
     if args.list:
         if not from_setup:
-            print("(no default detector size chosen yet: run the setup; using the size of yolov8n.onnx)\n")
+            print("(no default detector size chosen yet: run the setup; using the size of the current detector)\n")
         for n in mode_order(profiles):
             describe(n, profiles[n], default, full=True)
         return
@@ -313,7 +313,7 @@ def main():
         make_bats(profiles)
         return
     if not args.dry_run and not os.path.exists(paths.PERSON_MODEL):
-        sys.exit("yolov8n.onnx is missing: run  python -m screenblur setup  first")
+        sys.exit(f"{os.path.basename(paths.PERSON_MODEL)} is missing: run  python -m screenblur setup  first")
 
     state = read_json(STATE_FILE) or {}
     if args.mode:

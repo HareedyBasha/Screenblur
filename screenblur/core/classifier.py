@@ -31,14 +31,14 @@ class Classifier:
         os.replace(tmp, path)
 
 
-def load(path, direction):
+def load(path, direction, what="classifier"):
     """The saved classifier, or None when there is none or it was trained with other prompts."""
     if not os.path.exists(path):
         return None
     with np.load(path) as f:
         c = Classifier(f["w"], f["b"], f["direction"], [str(n) for n in f["names"]], f["honest"])
     if not c.matches(direction):
-        print("note: the classifier was trained with other prompts or another CLIP model: run tune again")
+        print(f"note: the {what} was trained with other prompts or another CLIP model: run tune again")
         return None
     return c
 

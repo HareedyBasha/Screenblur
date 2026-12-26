@@ -4,6 +4,7 @@ from screenblur.core import combine
 
 
 SECTION_KEYS = ("CHEST", "STOMACH", "WAIST", "THIGH", "KNEE")
+SECOND_FACE_P = 0.8          # how female a smaller face must read before it overrides the largest one
 
 
 def section_weight(k):
@@ -56,5 +57,10 @@ def pick_face(faces, w, h):
     if not ok:
         return None
     f = max(ok, key=lambda f: f[2] * f[3])
-    ratio = max(w, h) / max(1.0, f[3])
-    return f[4], float(combine.ramp(ratio, cfg.BODY_VIS_BUST, cfg.BODY_VIS_FULL, 0.1))
+    ratio = max(w, h) / max(1.0, f[3])          # how much body is in view: always judged from the largest face
+    p = f[4]
+    if cfg.SECOND_FACE_SHARE < 1.0:             # a woman beside a man in the same box
+        need = cfg.SECOND_FACE_SHARE * f[2] * f[3]
+        others = [g[4] for g in ok if g[2] * g[3] >= need and g[4] >= SECOND_FACE_P]
+        p = max([p] + others)
+    return p, float(combine.ramp(ratio, cfg.BODY_VIS_BUST, cfg.BODY_VIS_FULL, 0.1))

@@ -117,6 +117,15 @@ Press **Ctrl+C** in the console to quit. The overlay disappears immediately and 
 
 If no body model is found, the program prints a warning: people whose face isn't visible then stay "unknown" and follow `BLUR_UNKNOWN`.
 
+## Choosing the detector
+
+```
+python -m screenblur detector yolo26n     # try it
+python -m screenblur detector yolov8n     # go back
+```
+
+The command exports the model at your size, times it against the current one on `PERSON_DEVICE`, and switches only if it is no more than 5 % slower (`--force` overrides). On COCO, Ultralytics lists YOLO26n at 40.9 mAP with 5.4 billion operations against 37.3 and 8.7 for YOLOv8n; how much that buys on your games is something only your recordings can show (`replay` with `--set MODEL=...`). The choice is kept in `user\detector.txt`; the modes and video mode follow it. Scores are on much the same scale, so a tuned `CONF` carries over.
+
 ## Performance modes (start)
 
 Instead of editing settings, start the program through `start` and pick how hard it should work:
@@ -267,6 +276,9 @@ All settings are constants in `screenblur\settings.py`. Change them in `user\con
 |---|---|---|
 | `BLUR_THRESHOLD` | `0.50` | Blur when fused `p(female)` is at least this. **Lower blurs more when unsure** (more men blurred, fewer misses). Raise it for fewer false blurs. |
 | `PERSON_GATE_MIN` / `_LO` / `_HI` | `1.0` / `0.30` / `0.70` | The person gate: CLIP also asks "is this a person at all?" (needs `build-clip`). The less a crop looks like one (between `LO` and `HI`), the more all its face and body evidence is shrunk toward "no information", down to this share. `1.0` = off, which is the default; `tune` decides from your labeled text, cars and UI squares. |
+| `PERSON_VETO` | `0.0` | The learned *person check* (see *The person check*): a box it rates below this is never blurred. A blur flag beats it. `0` = off; `tune` chooses it. |
+| `SECOND_FACE_SHARE` | `0.5` | One box can hold two people: a face with at least this share of the largest face's area that reads clearly female counts instead. `1.0` = largest face only. Tuned by `tune`. |
+| `UNBLUR_EXTRA_Z` | `0.4` | Extra log-odds needed to clear someone who is already blurred, so a turned back or one bad frame doesn't un-blur a woman. `0` = same as the dead zone. |
 | `UNCERTAIN_Z_FACE` | `0.2` | The dead zone for people who have a face reading. A face is real evidence even when weak, so it needs a much smaller push than a body-only reading to decide. |
 | `UNCERTAIN_Z` | `0.6` | Dead zone, in log-odds, on each side of `BLUR_THRESHOLD`. Inside it the previous decision stays (new people follow `BLUR_UNKNOWN`). **Raise it** if armored or covered people still flip; lower it if real women are missed. `0` turns it off. |
 | `CLIP_CLASSIFIER` | `False` | Add the correction `tune` learned from your labels (`user\classifier.npz`) to the whole-body CLIP reading. `tune` writes this into `config.tuned.json`. |
@@ -528,9 +540,15 @@ python -m screenblur tune --verify                   (only check the fast evalua
 
 It writes `user\config.tuned.json`, which nothing loads by itself. If the report says the gain is real, run `copy user\config.tuned.json user\config.json`.
 
+### The person check
+
+Your `N` labels teach a second, separate question: *is there a person in this box at all?* It is a small classifier on the same CLIP embedding, trained on `W` + `M` against `N`, and judged only on sources it did not learn from. The report shows, per threshold, how many women it keeps and how many not-a-person boxes it rejects. `tune` then picks `PERSON_VETO` with the other settings, and saves the check to `user\person.npz`. A rejected box is never blurred (the debug view says `NOT A PERSON`). Because junk no longer gets through, `tune` can also afford a lower `CONF`, which finds more women.
+
+It needs 3 sources, 20 `W`/`M` and 20 `N` crops; `--person off` disables it. `N` includes "a piece of a body", so if you want partly hidden women blurred, check that *keeps women* stays near 100%. It covers boxes from the person detectors, not faces found by the full-screen scan.
+
 ### The classifier stage
 
-Before tuning the settings, `tune` trains a small classifier on your labels: a correction added to CLIP's whole-body woman / man score (`W` is female, `M` and `N` are not). It is pulled toward what the text prompts say, and moves away only as far as that helps on sources it did not train on.
+Before tuning the settings, `tune` trains a small classifier on your labels: a correction added to CLIP's whole-body woman / man score (`W` is female, `M` is not; `N` crops are left to the person check, and count as not female only when there is none). It is pulled toward what the text prompts say, and moves away only as far as that helps on sources it did not train on.
 
 - **The comparison.** For each group of sources, the settings are tuned on the other sources twice, without and with the classifier, both starting from the built-in defaults, and judged on the group neither saw. It is used only if it adds at least 1 point of match rate (`--classifier on` / `off` overrides).
 - **What it saves.** `user\classifier.npz`, and `"CLIP_CLASSIFIER": true` or `false` in `config.tuned.json`. An earlier classifier file is kept as `classifier.npz.bak`.
@@ -612,6 +630,10 @@ The models are not retrained. Each flag stores the person's CLIP embedding (and 
   - Pictures are read in name order. Only new or changed pictures need a CLIP pass, so start-up stays fast. `user\feedback\cache.npz` holds the embeddings of unchanged pictures, and deleting it just means everything is read again once.
 - **Other files:** `user\feedback\memory.npz` is rewritten from the folders at every start, so editing it directly has no lasting effect. The first time the program runs with this scheme, your old `memory.npz` is kept once as `memory.npz.bak`. A flag whose picture failed to save, or that was only in an old `memory.npz`, is lost at the next start. `ctrl+alt+y` (undo) still removes the last flag of the current session, and deletes its picture.
 
+### Flags teach `tune` too
+
+`ctrl+alt+j` labels the person `W` (blur), `ctrl+alt+u` labels them `M` (don't), and `ctrl+alt+n` marks a box that isn't a person (`N`). Each takes effect at once, and the next `tune` also trains the woman / man classifier and the person check on them: flag as you play, tune at the end of the day. The folders (`blur`, `unblur`, `notperson`) are the labels, so move or delete a picture to fix a wrong key press. Flags only add training examples; scores are still measured on your labelled crops. Flags made before this (no `.json` beside the picture) and scan-found heads are not used for training.
+
 ## Games and anti-cheat
 
 - Use **borderless windowed** mode. In exclusive fullscreen, capture may come back black and the overlay may not appear.
@@ -637,7 +659,7 @@ The models are not retrained. Each flag stores the person's CLIP embedding (and 
 
 ## Roadmap
 
-Detection ideas: read every face in a box (a man's larger face can hide a woman beside him), a separate bias for drawn characters, and separate "not a woman" prompt groups.
+Detection ideas: a separate bias for drawn characters, and separate "not a woman" prompt groups.
 
 1. Clip each target window to its visible area, so covering windows are never scanned.
 2. Labels for whole recordings (who is a woman, per frame), so that `replay` can report detector misses and real miss and false-blur rates over time, not only flicker. (Labels for single crops exist now: see *Tuning to your own labels*.)

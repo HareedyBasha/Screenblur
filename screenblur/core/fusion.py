@@ -43,8 +43,21 @@ def gate_factor(t):
     return float(combine.gate_factor(m, cfg.PERSON_GATE_MIN, cfg.PERSON_GATE_LO, cfg.PERSON_GATE_HI))
 
 
+def person_p(t):
+    """Mean learned p(this is a person), or None without a reading (check off, or no body pass yet)."""
+    return sum(t.person_readings) / len(t.person_readings) if t.person_readings else None
+
+
+def vetoed(t):
+    """The learned person check says there is nobody here. A 'blur' flag beats it."""
+    m = person_p(t)
+    return m is not None and m < cfg.PERSON_VETO and t.pin <= 0 and t.learned <= 0
+
+
 def fused_p(t):
     """Weighted average (in log-odds) of the face and body evidence; None if there is none."""
+    if vetoed(t):
+        return combine.VETO_P
     parts = []
     face, body = t.readings, t.body_readings
     fw = combine.face_weight(cfg.FACE_WEIGHT, cfg.STYLE_FACE_CUT, style_amount(t))
@@ -59,7 +72,9 @@ def fused_p(t):
     if not parts and not (t.learned or t.pin):
         return None
     z, _ = combine.weighted_log_odds([(w, p, True) for w, p in parts])
-    z = z * gate_factor(t)
+    gate = gate_factor(t)
+    if gate < 1.0:
+        z = combine.shrink_to_threshold(z, gate, cfg.BLUR_THRESHOLD)
     z = z + t.learned + t.pin                               # + what the feedback memory says
     return float(combine.sig(z))
 
@@ -76,6 +91,7 @@ def describe(t):
     b = sum(t.body_readings) / len(t.body_readings) if t.body_readings else None
     fmt = lambda v: "-" if v is None else f"{v:.2f}"
     return (f"face {fmt(f)} (n={len(t.readings)}) body {fmt(b)} (n={len(t.body_readings)}, x{body_factor(t):.2f}) gate x{gate_factor(t):.2f}{secs_text(t)} "
+            f"{'' if person_p(t) is None else f'person {person_p(t):.2f} '}"
             f"drawn {style_amount(t):.2f} learned {t.learned:+.1f} pin {t.pin:+.1f}")
 
 
@@ -89,7 +105,10 @@ def should_blur(t):
     zz = combine.margin(p, cfg.BLUR_THRESHOLD)
     band = cfg.UNCERTAIN_Z_FACE if t.readings else cfg.UNCERTAIN_Z      # body-only evidence is the shaky kind
     # evidence too weak to change anything keeps the earlier decision
-    out = bool(combine.decide(zz, band, t.decision if t.decision is not None else cfg.BLUR_UNKNOWN))
+    previous = t.decision if t.decision is not None else cfg.BLUR_UNKNOWN
+    # clearing someone already blurred takes more evidence than clearing someone new
+    clear_band = band + (cfg.UNBLUR_EXTRA_Z if t.decision else 0.0)
+    out = True if zz >= band else False if zz <= -clear_band else bool(previous)
     if cfg.DEBUG_FLIPS and out != t.decision and t.decision is not None:
         print(f"decision -> {'BLUR' if out else 'clear'} at {tuple(int(v) for v in t.box)} "
               f"p={p:.2f} | {describe(t)}")

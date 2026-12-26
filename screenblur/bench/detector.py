@@ -133,7 +133,7 @@ def bench(args):
     for path in files:
         label = os.path.splitext(os.path.basename(path))[0]
         if path == LIVE_MODEL:
-            label = "live:yolov8n"
+            label = "live:" + paths.PERSON_NET
         saved = False
         runs = [(d, g) for d in args.devices for g in (args.gpu_ids if d == "gpu" else [0])]
         for device, gid in runs:
@@ -191,7 +191,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--export", action="store_true", help="phase 1: export the sizes")
     ap.add_argument("--bench", action="store_true", help="phase 2: time and compare")
-    ap.add_argument("--models", nargs="+", default=["yolov8n"], help="export: e.g. yolov8n yolov8s")
+    ap.add_argument("--models", nargs="+", default=[paths.PERSON_NET], help="export: e.g. yolov8n yolov8s")
     ap.add_argument("--sizes", nargs="+", default=DEFAULT_SIZES, help="export: HxW, multiples of 32")
     ap.add_argument("--image", help="bench: screenshot of the problem scene")
     ap.add_argument("--screen", default="2560x1440", help="bench: noise size when no --image")

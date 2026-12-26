@@ -36,6 +36,7 @@ class Track:
         self.sec = {}                     # section index -> (readings, share of the band inside the box)
         self.sig_sec = None               # whether the last body check read sections (the skip rule needs it)
         self.pres_readings = ()           # CLIP's p(this is a person) readings (PERSON_GATE_MIN)
+        self.person_readings = ()         # learned p(this is a person) readings (PERSON_VETO)
         self.hits = 0                     # detector loops that found this person
         self.extra = False                # born from an anime box that YOLO didn't have
         self.body_sig = self.face_sig = self.sig_mem = None   # thumbnails of the last crops read (skip identical ones)
@@ -92,6 +93,9 @@ class Track:
     def add_pres_reading(self, p):
         self.pres_readings = (self.pres_readings + (p,))[-cfg.WINDOW:]
 
+    def add_person_reading(self, p):
+        self.person_readings = (self.person_readings + (p,))[-cfg.WINDOW:]
+
     def add_style_reading(self, p):
         self.style_readings = (self.style_readings + (p,))[-cfg.WINDOW:]
 
@@ -110,6 +114,7 @@ def inherit(new, grave, now):
     new.last_check, new.last_body_check = g.last_check, g.last_body_check
     new.hits, new.vis, new.pres_readings = g.hits, g.vis, g.pres_readings
     new.geom, new.sec = g.geom, dict(g.sec)
+    new.person_readings = g.person_readings
 
 
 def update_tracks(tracks, boxes, weak=(), grave=None, extra=()):

@@ -52,7 +52,7 @@ import numpy as np
 
 
 from screenblur import paths
-from screenblur.core import combine
+from screenblur.core import classifier, combine
 from screenblur.core.combine import logit, sig
 from screenblur import settings as cfg
 from screenblur.core import fusion as fusion_mod
@@ -93,6 +93,8 @@ SPACE = [
     ("BODY_W_THIGH", 0.0, 3.0, "float", False),
     ("BODY_W_KNEE", 0.0, 3.0, "float", False),
     ("BLUR_UNKNOWN", 0, 1, "bool", False),
+    ("PERSON_VETO", 0.0, 0.6, "float", False),          # never above 0.6: that would drop likely people
+    ("SECOND_FACE_SHARE", 0.2, 1.0, "float", False),
 ]
 SECTION_PARAMS = [n for n in [x[0] for x in SPACE] if n.startswith("BODY_W_")]
 NAMES = [s[0] for s in SPACE]
@@ -106,7 +108,7 @@ BUDGETS = {   # lhs samples, cma runs, evals per run, cv: lhs, runs, evals
 # ============================================================== the data
 class Data:
     FIELDS = ["lab", "grp", "ysc", "asc", "wb", "hb", "cw", "ch", "hw", "hh", "fdet", "fw", "fh", "fp",
-              "f0", "f1", "g", "ds", "dp", "sec_f0", "sec_f1", "sec_g", "sec_cov", "sec_emb", "corr"]
+              "f0", "f1", "g", "ds", "dp", "sec_f0", "sec_f1", "sec_g", "sec_cov", "sec_emb", "corr", "person"]
 
     def __init__(self, **kw):
         for k, v in kw.items():
@@ -118,12 +120,16 @@ class Data:
                 setattr(self, k, np.zeros((self.n, nsec)))
         if not hasattr(self, "corr"):                              # the classifier's log-odds; zero without one
             self.corr = np.zeros(self.n)
+        if not hasattr(self, "person"):                            # the person check's p; 1 = no check
+            self.person = np.ones(self.n)
+        if not hasattr(self, "has_person"):
+            self.has_person = False
         if not hasattr(self, "sec_emb"):
             self.sec_emb = np.zeros((self.n, nsec, 1), np.float32)
 
     def subset(self, idx):
         kw = {k: getattr(self, k)[idx] for k in self.FIELDS + ["names", "emb"] if hasattr(self, k)}
-        kw.update(has_gear=self.has_gear, has_style=self.has_style, has_pres=self.has_pres,
+        kw.update(has_gear=self.has_gear, has_style=self.has_style, has_pres=self.has_pres, has_person=self.has_person,
                   anime_used=self.anime_used, group_names=self.group_names)
         return Data(**kw)
 
@@ -286,6 +292,8 @@ def build_data(folder, only_labels=("W", "M", "N"), entries=None, cache_name="fe
              sec_emb=np.array([r["sec_emb"] for r in rows], np.float32), has_gear=body.gear is not None, has_style=body.style is not None,
              has_pres=bool(body.has_presence), anime_used=bool(meta.get("anime_used")), group_names=groups)
     d.corr = classifier_corrections(d, body, honest=True)
+    d.person = person_probabilities(d, body, honest=True)
+    d.has_person = body.person_head is not None
     return d, body
 
 
@@ -309,6 +317,18 @@ def classifier_corrections(data, body, honest):
         for i, name in enumerate(data.names):
             corr[i] = model.honest.get(str(name), corr[i])
     return corr
+
+
+def person_probabilities(data, body, honest):
+    """The saved person check's p(person) for every crop (ones when there is none). honest: as for the classifier."""
+    model = getattr(body, "person_head", None)
+    if model is None:
+        return np.ones(data.n)
+    z = np.array(model.correction(data.emb), np.float64)
+    if honest:
+        for i, name in enumerate(data.names):
+            z[i] = model.honest.get(str(name), z[i])
+    return sig(z)
 
 
 # ============================================================== the parameter space
@@ -362,7 +382,10 @@ def active_params(data, fixed_names, only):
     if not (data.sec_cov > 0).any():
         off |= set(SECTION_PARAMS)
     if not (data.fdet > 0).any():
-        off |= {"FACE_CONF", "MIN_FACE_PX", "BODY_VIS_BUST", "BODY_VIS_FULL", "BODY_MIN_W", "UNCERTAIN_Z_FACE"}
+        off |= {"FACE_CONF", "MIN_FACE_PX", "BODY_VIS_BUST", "BODY_VIS_FULL", "BODY_MIN_W", "UNCERTAIN_Z_FACE",
+                "SECOND_FACE_SHARE"}
+    if not data.has_person:
+        off.add("PERSON_VETO")
     act = [n for n in NAMES if n not in off]
     if only:
         act = [n for n in act if n in only]
@@ -403,7 +426,7 @@ def match_rate(lab, b, fp_weight=1.0, n_weight=1.0):
 
 
 class Result:
-    __slots__ = ("blur", "detected", "out", "p", "zz", "band", "has_parts")
+    __slots__ = ("blur", "detected", "out", "p", "zz", "band", "has_parts", "veto")
 
 
 class Evaluator:
@@ -416,6 +439,21 @@ class Evaluator:
         self.W, self.M, self.N = data.lab == 0, data.lab == 1, data.lab == 2
         self.r = np.arange(data.n)
 
+    def faces(self, P):
+        """(has a face, the face p(female) that counts, height of the largest face): sections.pick_face, vectorised."""
+        d, r = self.d, self.r
+        head_ok = (d.hw >= P["MIN_FACE_PX"]) & (d.hh >= P["MIN_FACE_PX"])
+        elig = (d.fdet >= P["FACE_CONF"]) & (d.fw >= P["MIN_FACE_PX"]) & head_ok[:, None]
+        area = np.where(elig, d.fw * d.fh, -1.0)
+        j = area.argmax(1)
+        has_face = area[r, j] > 0
+        pf = d.fp[r, j]
+        if P["SECOND_FACE_SHARE"] < 1.0:
+            other = (elig & (area >= P["SECOND_FACE_SHARE"] * area[r, j][:, None])
+                     & (d.fp >= sections_mod.SECOND_FACE_P))
+            pf = np.where(other.any(1), np.maximum(pf, np.where(other, d.fp, -1.0).max(1)), pf)
+        return has_face, pf, d.fh[r, j]
+
     def run(self, P, learned=None):
         d, fx, r = self.d, self.fx, self.r
         R = Result()
@@ -425,11 +463,7 @@ class Evaluator:
             det = det | (d.asc >= P["ANIME_CONF"])
         # face: the largest face that passes FACE_CONF / MIN_FACE_PX, in a head crop big enough to search
         head_ok = (d.hw >= P["MIN_FACE_PX"]) & (d.hh >= P["MIN_FACE_PX"])
-        elig = (d.fdet >= P["FACE_CONF"]) & (d.fw >= P["MIN_FACE_PX"]) & head_ok[:, None]
-        area = np.where(elig, d.fw * d.fh, -1.0)
-        j = area.argmax(1)
-        has_face = area[r, j] > 0
-        pf, fhh = d.fp[r, j], d.fh[r, j]
+        has_face, pf, fhh = self.faces(P)
         vis = combine.visibility(np.maximum(d.wb, d.hb), fhh, P["BODY_VIS_BUST"], P["BODY_VIS_FULL"])
         # body
         crop_ok = (d.ch >= P["BODY_MIN_PX"]) & (d.cw >= P["BODY_MIN_PX"] // 2)     # the CLIP pass happens
@@ -464,26 +498,30 @@ class Evaluator:
         z, has_parts = combine.weighted_log_odds(evidence)
         if d.has_pres and P["PERSON_GATE_MIN"] < 1.0:
             g = combine.gate_factor(sig(S * d.dp), P["PERSON_GATE_MIN"], P["PERSON_GATE_LO"], P["PERSON_GATE_HI"])
-            z = z * np.where(crop_ok, g, 1.0)
+            z = combine.shrink_to_threshold(z, np.where(crop_ok, g, 1.0), P["BLUR_THRESHOLD"])
         if learned is not None:                                # the flag memory's push, added after the gate as in fused_p
             z = z + learned
             has_parts = has_parts | (learned != 0)
+        veto = crop_ok & (d.person < P["PERSON_VETO"])         # the learned person check, as in fusion.vetoed
+        if learned is not None:
+            veto = veto & (learned <= 0)
+        z = np.where(veto, logit(combine.VETO_P), z)
+        has_parts = has_parts | veto
         zz = combine.margin(sig(z), P["BLUR_THRESHOLD"])
         band = np.where(has_face, P["UNCERTAIN_Z_FACE"], P["UNCERTAIN_Z"])
         out = np.where(has_parts, combine.decide(zz, band, P["BLUR_UNKNOWN"]), P["BLUR_UNKNOWN"])
         R.blur, R.detected, R.out, R.zz, R.band, R.has_parts = det & out, det, out, zz, band, has_parts
+        R.veto = veto
         R.p = sig(zz + float(logit(np.array(P["BLUR_THRESHOLD"]))))
         return R
 
     def readings(self, P):
         """The reading of each evidence source on its own, for every crop (nan = that source has no reading):
         face, whole body, and each body section (even those whose weight is 0). Same formulas as run()."""
-        d, r, S = self.d, self.r, P["CLIP_SCALE"]
+        d, S = self.d, P["CLIP_SCALE"]
         head_ok = (d.hw >= P["MIN_FACE_PX"]) & (d.hh >= P["MIN_FACE_PX"])
-        elig = (d.fdet >= P["FACE_CONF"]) & (d.fw >= P["MIN_FACE_PX"]) & head_ok[:, None]
-        area = np.where(elig, d.fw * d.fh, -1.0)
-        j = area.argmax(1)
-        pf = np.where(area[r, j] > 0, d.fp[r, j], np.nan)
+        has_face, p_face, _ = self.faces(P)
+        pf = np.where(has_face, p_face, np.nan)
         crop_ok = (d.ch >= P["BODY_MIN_PX"]) & (d.cw >= P["BODY_MIN_PX"] // 2)
 
         def body_p(f0, f1, g, corr=0.0):
@@ -888,7 +926,8 @@ def reasons(ev, R):
     out = {"W_total": int(ev.W.sum()), "W_missed": int(miss.sum()),
            "W_not_detected": int((miss & ~det).sum()),
            "W_no_evidence": int((miss & det & ~hp).sum()),
-           "W_read_not_female": int((miss & det & hp & (zz <= -band)).sum()),
+           "W_vetoed": int((miss & det & R.veto).sum()),
+           "W_read_not_female": int((miss & det & hp & (zz <= -band) & ~R.veto).sum()),
            "W_undecided": int((miss & det & hp & (zz > -band) & (zz < band)).sum())}
     for name, m in (("M", ev.M), ("N", ev.N)):
         fb = m & R.blur
@@ -905,6 +944,7 @@ def print_shortfall(ev, R, data, args, title):
         print(f"  W (should be blurred): {r['W_total'] - r['W_missed']} of {r['W_total']} blurred; {r['W_missed']} missed:")
         for key, text in (("W_not_detected", "the detector never boxed it at this CONF / ANIME_CONF (raise recall: lower the confidence; flags can't fix this)"),
                           ("W_read_not_female", "judged not female (the face / body readings said man or nothing)"),
+                          ("W_vetoed", "rejected as 'not a person' by the person check (check the label; flags beat it)"),
                           ("W_undecided", "too close to call, so left alone (inside the dead zone)"),
                           ("W_no_evidence", "no face and no body reading at all")):
             if r[key]:
@@ -953,6 +993,8 @@ def main():
     ap.add_argument("--classifier", default="auto", choices=["auto", "off", "on"],
                     help="train a classifier on your labels and compare with it off and on (default auto: used only if "
                          "it helps on unseen sources)")
+    ap.add_argument("--person", default="auto", choices=["auto", "off"],
+                    help="learn a 'not a person' check from your N labels (default auto)")
     ap.add_argument("--test", help="a labeled folder that nothing is tuned on, for a final current / new comparison")
     ap.add_argument("--flags", default="auto", choices=["auto", "off"],
                     help="second stage: also pick crops to flag (default auto: used only if it demonstrably helps)")
@@ -1018,7 +1060,7 @@ def check_start_point(base, tuned_path):
           f"{tuned_path}\n")
 
 
-def held_back_report(args, body, data, current, tuned, trained):
+def held_back_report(args, body, data, current, tuned, trained, person=None):
     """Current against new settings on a labeled folder that nothing was tuned or trained on (flags not included)."""
     test, _ = build_data(args.test)
     same = set(test.group_names) & set(data.group_names)
@@ -1027,6 +1069,8 @@ def held_back_report(args, body, data, current, tuned, trained):
     fixed = fixed_settings()
     live = classifier_corrections(test, body, honest=False)              # as the current config runs
     before = Evaluator(test, fixed, args.fp_weight, args.n_weight).run(current).blur
+    if person:
+        test.person = sig(person[0].correction(test.emb))
     if trained:
         test.corr = np.where(test.hb >= cfg.BODY_MIN_PX, trained[1].correction(test.emb), 0.0) if trained[0] \
             else np.zeros(test.n)
@@ -1053,10 +1097,25 @@ def run_tune(args, data=None, body=None):
     for s_ in freeze + only:
         if s_ not in NAMES:
             sys.exit(f"unknown setting {s_}; tunable: {', '.join(NAMES)}")
+    fpw, nw = args.fp_weight, args.n_weight
+    # what the program does today, measured before anything new is learned
+    now = Space(base, [])
+    R0 = Evaluator(data, fixed, fpw, nw).run(now.values(now.u0))
+    person, extra = None, None
+    if not (getattr(args, "evidence", False) or args.verify):
+        from screenblur.tuning import flagged
+        extra = flagged.load()
+    person_off = getattr(args, "person", "auto") == "off"
+    if person_off:                                             # not even one saved by an earlier run
+        data.person, data.has_person = np.ones(data.n), False
+    elif not (getattr(args, "evidence", False) or args.verify):
+        from screenblur.tuning import classify
+        person = classify.person_stage(data, body, args, extra)
+        if person:
+            data.person, data.has_person = person[1], True
     act_names, off = active_params(data, freeze, only)
     space = Space(base, act_names)
     ev = Evaluator(data, fixed, args.fp_weight, args.n_weight)
-    fpw, nw = args.fp_weight, args.n_weight
     mrate = lambda lab, b: match_rate(lab, b, fpw, nw)
 
     if getattr(args, "evidence", False):
@@ -1074,18 +1133,21 @@ def run_tune(args, data=None, body=None):
     t_start = time.time()
 
     base_vals = space.values(space.u0)
-    R0 = ev.run(base_vals)
     s0 = ev.summary(R0)
     print(f"\ncurrent settings: match rate {100 * mrate(data.lab, R0.blur):.1f}%   ({fmt_rates(s0)})")
 
     tols = {i: getattr(args, "section_tol", 0.01) for i, n in enumerate(NAMES) if n in SECTION_PARAMS}
+    if person and person[2]:
+        # a reliable person check stays on even where these crops don't need it: the next game's UI isn't in them
+        tols[NAMES.index("PERSON_VETO")] = -1e-9
     current_blur = R0.blur.copy()
 
     # ---- stage 0: the classifier (before the settings, so that they are tuned for whichever wins)
     trained = None
     if args.classifier != "off":
         from screenblur.tuning import classify
-        trained = classify.stage(data, body, act_names, fixed, budget, args, tols)
+        trained = classify.stage(data, body, act_names, fixed, budget, args, tols, without_n=bool(person and person[2]),
+                                 extra=extra)
         if trained:
             data.corr = trained[2] if trained[0] else np.zeros(data.n)
 
@@ -1245,6 +1307,14 @@ def run_tune(args, data=None, body=None):
         print("\nbody sections: none earned its CLIP pass on your labels (each had to add at least "
               f"{100 * getattr(args, "section_tol", 0.01):.0f} points; --section-tol)")
 
+    if person:
+        if P["PERSON_VETO"] > 0:
+            n_cut = int((ev.N & Rfin.veto).sum())
+            w_cut = int((ev.W & Rfin.veto).sum())
+            print(f"\nperson check on at {P['PERSON_VETO']:.2f}: rejects {n_cut} of {n_n} N crops and {w_cut} of {n_w} W crops")
+        else:
+            print("\nperson check: trained, but it did not earn its place on these crops, so PERSON_VETO is 0")
+
     evidence_report(ev, P, R1, data, "tuned settings")
     print_shortfall(ev, Rfin, data, args, "with flags" if use_flags else "tuned settings")
     print("\nthe most confident mistakes (check their labels first; wrong labels are common):")
@@ -1277,13 +1347,10 @@ def run_tune(args, data=None, body=None):
         new_cfg["ANIME_CONF_LOW"] = round(min(cfg.ANIME_CONF_LOW, new_cfg["ANIME_CONF"] * 0.5), 3)
     if trained:
         new_cfg["CLIP_CLASSIFIER"] = bool(trained[0])
-        if trained[0]:
-            if os.path.exists(paths.CLASSIFIER):
-                shutil.copy2(paths.CLASSIFIER, paths.CLASSIFIER + ".bak")
-            paths.ensure_dirs()
-            trained[1].save(paths.CLASSIFIER)
+    if person_off:
+        new_cfg["PERSON_VETO"] = 0.0
     if args.test:
-        held_back_report(args, body, data, base, P, trained)
+        held_back_report(args, body, data, base, P, trained, person)
     flags_dir = os.path.join(os.path.dirname(os.path.abspath(args.out)), "flags_tuned")
     if use_flags:
         new_cfg["FEEDBACK_SIM"] = fl["sim"]
@@ -1299,6 +1366,20 @@ def run_tune(args, data=None, body=None):
                          os.path.join(flags_dir, "blur" if sgn > 0 else "unblur", f"tuned_{data.names[i]}.jpg"))
     gain_set = (cv_line[0] if cv_line is not None else None)
     recommended = (cv_line is None and s1["score"] > s0["score"] + 0.01) or (cv_line is not None and cv_line[3] >= 0.9)
+    kept_old = []
+    for wanted, model, path, in_use in (
+            (bool(trained and trained[0]), trained[1] if trained else None, paths.CLASSIFIER, cfg.CLIP_CLASSIFIER),
+            (bool(person and P["PERSON_VETO"] > 0), person[0] if person else None, paths.PERSON_HEAD,
+             cfg.PERSON_VETO > 0)):
+        if not wanted:
+            continue
+        if not recommended and in_use and os.path.exists(path):
+            kept_old.append(os.path.basename(path))     # the program loads it by itself: leave the old one alone
+            continue
+        paths.ensure_dirs()
+        if os.path.exists(path):
+            shutil.copy2(path, path + ".bak")
+        model.save(path)
     meta = {"tuned": datetime.datetime.now().isoformat(timespec="seconds"), "crops": int(data.n),
             "W": n_w, "M": n_m, "N": n_n, "budget": args.budget, "fp_weight": fpw, "n_weight": nw,
             "match_rate_current": round(mrate(data.lab, R0.blur), 4),
@@ -1313,6 +1394,9 @@ def run_tune(args, data=None, body=None):
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=1)
     print(f"\nwrote {args.out}")
+    if kept_old:
+        print(f"Kept your current {', '.join(kept_old)}: the new result is not clearly better, and the program loads "
+              f"that file by itself.")
     if recommended:
         print(f'Settings recommended. To use them every time:  copy "{os.path.abspath(args.out)}" "{paths.CONFIG}"\n'
               f'Or for one run only:  python -m screenblur run --config "{os.path.abspath(args.out)}"')
@@ -1331,6 +1415,7 @@ def run_tune(args, data=None, body=None):
 def verify(data, body, space, rng, n_cfg=12, n_crops=150):
     """The fast evaluator vs blur.py's own pick_face / fused_p / should_blur on random configurations."""
     data.corr = classifier_corrections(data, body, honest=False)
+    data.person = person_probabilities(data, body, honest=False)
     ev = Evaluator(data, fixed_settings())
     idx = rng.choice(data.n, min(n_crops, data.n), replace=False)
     saved = {n: getattr(cfg, n) for n in NAMES}
@@ -1364,6 +1449,8 @@ def verify(data, body, space, rng, n_cfg=12, n_crops=150):
                         t.add_style_reading(sp)
                     if body.has_presence:
                         t.add_pres_reading(body.presence(emb))
+                    if body.person_head is not None and cfg.PERSON_VETO > 0:
+                        t.add_person_reading(body.person_p(emb))
                     if data.hw[i] >= cfg.MIN_FACE_PX and data.hh[i] >= cfg.MIN_FACE_PX:
                         for k in range(len(sections_mod.SECTION_KEYS)):
                             if sections_mod.section_weight(k) > 0 and data.sec_cov[i, k] > 0:
@@ -1399,6 +1486,7 @@ def verify(data, body, space, rng, n_cfg=12, n_crops=150):
 def verify_flags(data, body, space, rng, n_flags=20, n_crops=60):
     """The vectorized flag push vs ClipStage.learned_bias on the real memory code."""
     data.corr = classifier_corrections(data, body, honest=False)
+    data.person = person_probabilities(data, body, honest=False)
     ev = Evaluator(data, fixed_settings())
     P = space.values(space.u0)
     saved = (cfg.FEEDBACK_SIM, cfg.FEEDBACK_STRENGTH, body.memory, cfg.DEBUG_FLIPS)
@@ -1438,6 +1526,8 @@ def verify_flags(data, body, space, rng, n_flags=20, n_crops=60):
                         t.add_style_reading(sp)
                     if body.has_presence:
                         t.add_pres_reading(body.presence(data.emb[i]))
+                    if body.person_head is not None and cfg.PERSON_VETO > 0:
+                        t.add_person_reading(body.person_p(data.emb[i]))
                 if data.ch[i] >= cfg.BODY_MIN_PX and data.cw[i] >= cfg.BODY_MIN_PX // 2 \
                         and data.hw[i] >= cfg.MIN_FACE_PX and data.hh[i] >= cfg.MIN_FACE_PX:
                     for k in range(len(sections_mod.SECTION_KEYS)):

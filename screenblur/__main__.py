@@ -12,6 +12,7 @@ COMMANDS = {
     "label": ("tuning.label", "tuning step 2: label them"),
     "tune": ("tuning.tune", "tuning step 3: find better settings"),
     "eval-style": ("tuning.eval_style", "measure the drawn / real router"),
+    "detector": ("install.detector", "choose the person detector (e.g. yolo26n), if it is no slower"),
     "bench-detector": ("bench.detector", "time the person detector"),
     "bench-clip": ("bench.clip", "time the CLIP model"),
     "build-clip": ("install.prompts", "rebuild the CLIP files after editing prompts"),

@@ -213,6 +213,8 @@ def main():
         if not hasattr(cfg, k):
             sys.exit(f"blur.py has no setting {k}")
         overrides[k] = parse_value(v)
+    for k, v in overrides.items():          # MODEL and the device settings are read while the models load
+        setattr(cfg, k, v)
     print("loading models ...")
     models = loader_mod.load_models()
     name = os.path.basename(os.path.normpath(args.folder))

@@ -1,5 +1,6 @@
 """Every folder and data file the program uses. Change a location here and nowhere else."""
 import os
+import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -8,7 +9,26 @@ SIZES = os.path.join(MODELS, "sizes")           # person detector exported at ot
 USER = os.path.join(ROOT, "user")               # your settings, flags and saved choices
 DATA = os.path.join(ROOT, "data")               # recordings, datasets, benchmark pictures
 
-PERSON_MODEL = os.path.join(MODELS, "yolov8n.onnx")
+DETECTOR_NAMES = r"yolo(v8|11|26)[nsmlx]"
+
+
+def person_model(name):
+    return os.path.join(MODELS, name + ".onnx")
+
+
+def chosen_detector(file):
+    """The detector picked with `python -m screenblur detector`, else the original yolov8n."""
+    try:
+        with open(file, encoding="utf-8") as f:
+            name = f.read().strip()
+    except OSError:
+        return "yolov8n"
+    return name if re.fullmatch(DETECTOR_NAMES, name) and os.path.exists(person_model(name)) else "yolov8n"
+
+
+DETECTOR_FILE = os.path.join(USER, "detector.txt")
+PERSON_NET = chosen_detector(DETECTOR_FILE)
+PERSON_MODEL = person_model(PERSON_NET)
 ANIME_MODEL = os.path.join(MODELS, "anime_person.onnx")
 CLIP_IMAGE_MODEL = os.path.join(MODELS, "clip_image.onnx")
 CLIP_PROMPTS = os.path.join(MODELS, "clip_prompts.npz")
@@ -19,6 +39,7 @@ ACTIVE_CONFIG = os.path.join(USER, "config.active.json")
 TUNED_CONFIG = os.path.join(USER, "config.tuned.json")
 PROFILES = os.path.join(USER, "profiles.json")
 CLASSIFIER = os.path.join(USER, "classifier.npz")
+PERSON_HEAD = os.path.join(USER, "person.npz")
 TARGET_APPS = os.path.join(USER, "target_apps.txt")
 FEEDBACK = os.path.join(USER, "feedback")
 SETUP_STATE = os.path.join(USER, "setup_state.json")

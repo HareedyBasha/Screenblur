@@ -222,7 +222,9 @@ def analysis_plan(mode, args, info):
     s["MOTION_COMP"] = bool(args.motion_comp)           # a video is detected on every frame: no need to follow scrolling
     s["MOTION_PREDICT"] = False
     s["DEBUG_FLIPS"] = s["DEBUG_RAW"] = s["TIMING"] = False
-    detector = args.detector or t["detector"]
+    from screenblur import paths
+    # the modes name YOLOv8 sizes; follow the family chosen with `python -m screenblur detector`
+    detector = args.detector or t["detector"].replace("yolov8", paths.PERSON_NET[:-1])
     size = None
     if detector != "live":
         if args.yolo:
@@ -230,18 +232,17 @@ def analysis_plan(mode, args, info):
         elif t["scale"] == "native":
             size = (min(1280, ceil32(info["h"])), min(2304, ceil32(info["w"])))
         else:
-            try:
-                import start as launcher
-                default, _ = launcher.default_size()
-                ladder = launcher.ladder_for(default)
-            except ImportError:
-                default, ladder = (288, 512), [(224, 384), (288, 512), (384, 672), (480, 864), (576, 1024),
-                                               (736, 1312), (896, 1600)]
+            from screenblur.install import modes as launcher
+            default, _ = launcher.default_size()        # the size chosen in setup
+            ladder = launcher.ladder_for(default)
             target = default[0] * default[1] * t["scale"]
             size = min(ladder, key=lambda z: abs(math.log(z[0] * z[1] / target)))
     lag_gap = min(float(gap) if gap is not None else 0.25, 0.25)
-    sig = json.dumps({"mode": mode, "detector": detector, "size": size, "settings": s, "lag": lag_gap},
-                     sort_keys=True, default=str)
+    from screenblur import settings as cfg
+    learned = [os.path.getmtime(f) if os.path.exists(f) else 0 for f in (paths.CLASSIFIER, paths.PERSON_HEAD)]
+    # your config and what tune learned are part of the fingerprint: after a re-tune, the video is analysed again
+    sig = json.dumps({"mode": mode, "detector": detector, "size": size, "settings": s, "lag": lag_gap,
+                      "config": cfg.settings_snapshot(), "learned": learned}, sort_keys=True, default=str)
     return {"settings": s, "detector": detector, "size": size, "lag_gap": lag_gap, "sig": sig}
 
 
@@ -260,7 +261,7 @@ def analyse(src, info, args, work, mode, plan):
             cfg.MODEL = path
             print(f"person detector: {plan['detector']} at {size[0]}x{size[1]}")
         else:
-            print(f"warning: {plan['detector']} at {size[0]}x{size[1]} is not usable; using yolov8n.onnx as it is")
+            print(f"warning: {plan['detector']} at {size[0]}x{size[1]} is not usable; using the live detector as it is")
     person_sess, face_stages, body, scan_stage, anime = loader_mod.load_models()
     if body is None:
         print("WARNING: no CLIP body stage: people without a readable face will be judged by BLUR_UNKNOWN only")
@@ -762,7 +763,7 @@ def main():
     ap.add_argument("--config", help="settings file for blur.py (default: config.json if it exists)")
     ap.add_argument("--mode", choices=ORDER, help="how much effort the analysis gets (asked if not given)")
     g = ap.add_argument_group("analysis (each overrides what the mode sets)")
-    g.add_argument("--detector", help="yolov8n / s / m / l / x, or 'live' = yolov8n.onnx as it is")
+    g.add_argument("--detector", help="e.g. yolov8m, yolo26m, or 'live' = the live detector as it is")
     g.add_argument("--yolo", help="detector input size HxW, multiples of 32")
     g.add_argument("--read-interval", type=float,
                    help="seconds between a person's face and CLIP checks (0 = every frame)")

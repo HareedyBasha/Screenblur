@@ -310,7 +310,7 @@ def pixels(name):
 
 
 def cached(size):
-    return yolo.export_path("yolov8n", size)
+    return yolo.export_path(paths.PERSON_NET, size)
 
 
 def current_size():
@@ -345,7 +345,7 @@ def bench_signature(images):
 
 
 def export_size(size, repair=True):
-    ok = yolo.export("yolov8n", size)
+    ok = yolo.export(paths.PERSON_NET, size)
     if repair:
         fix_onnxruntime(False)                 # the export may have installed the CPU-only package
     return ok
@@ -421,7 +421,7 @@ def choose_yolo(state, check, force_bench):
     fresh = bool(bench and sig and bench.get("sig") == sig)
     default = parse_size(state["yolo_default"]) if state.get("yolo_default") else None
     if check:
-        say("ok" if now else "MISSING", f"yolov8n.onnx: {size_name(now)}" if now else "yolov8n.onnx")
+        say("ok" if now else "MISSING", os.path.basename(LIVE_YOLO) + (f": {size_name(now)}" if now else ""))
         if default:
             say("ok", f"default size for the modes in the start menu: {size_name(default)}")
         if not images:
@@ -464,7 +464,7 @@ def choose_yolo(state, check, force_bench):
             say("FAILED", f"export of {size_name(size)}; your current model is unchanged")
             return
         shutil.copy2(cached(size), LIVE_YOLO)
-        say("ok", f"yolov8n.onnx is now {size_name(size)}. Restart blur.py to use it.")
+        say("ok", f"{os.path.basename(LIVE_YOLO)} is now {size_name(size)}. Restart blur.py to use it.")
         if now and os.path.exists(paths.CONFIG):
             print("  Your config.json may hold a CONF tuned at the old size: collect new crops and run tune again.")
     else:

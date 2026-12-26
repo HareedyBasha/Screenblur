@@ -63,6 +63,8 @@ def check_body(body, frame, track):
             track.add_style_reading(sp)
         if getattr(body, "has_presence", False):
             track.add_pres_reading(body.presence(emb))     # 'is this a person at all', also free
+        if getattr(body, "person_head", None) is not None and cfg.PERSON_VETO > 0:
+            track.add_person_reading(body.person_p(emb))   # the same question, learned from your labels
         if want_sec:                                       # one more CLIP pass per section in use
             fh_, fw_ = frame.shape[:2]
             x, y, w, h = track.box
